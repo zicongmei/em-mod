@@ -5,6 +5,7 @@
 *.o
 *.ko
 *.obj
+!examples/*.obj
 *.elf
 
 # Linker output
@@ -53,3 +54,10 @@ dkms.conf
 
 # debug information files
 *.dwo
+.idea/
+
+# Build outputs & Python caches
+build/
+__pycache__/
+*.py[cod]
+*.egg-info/

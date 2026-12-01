@@ -1,0 +1,72 @@
+# em-mod: C11 Improved Marching-on-in-Degree (MOD) TD-EFIE Solver
+
+A standalone C11 implementation of the **Improved Marching-on-in-Degree (MOD)** Time-Domain Electric Field Integral Equation (TD-EFIE) solver for perfectly conducting (PEC) structures discretized with **triangular surface patches (RWG)**, **thin-wire segments (piecewise triangular)**, and **connected wire-to-surface attachment junctions**.
+
+Implements the 3-term associated Laguerre temporal basis and fused Green's function assembly from:
+- Z. Mei, Y. Zhang, T. K. Sarkar, B. H. Jung, A. García-Lampérez, and M. Salazar-Palma, *"An Improved Marching-on-in-Degree Method Using a New Temporal Basis"*, IEEE Trans. Antennas Propag., 2011.
+- Z. Mei, *"Solving Time Domain Scattering and Radiation Problems in a Marching-on-in-Degree Technique for Method of Moment"*, Ph.D. Dissertation, Syracuse University, 2014.
+
+## Architecture
+
+- **`packages/linsolve/` (`libem_linsolve.a`):** Independent, swappable column-major dense linear algebra package supporting:
+  - `cpu`: Pure-C OpenMP Cholesky / pivoted LU fallback (zero dependencies)
+  - `lapack`: System LAPACK / BLAS (`dpotrf_`/`dpotrs_`/`dsymv_` in double, `spotrf_`/`spotrs_`/`ssymv_` in float)
+  - `cuda`: NVIDIA cuSOLVER / cuBLAS (`backend_cuda.cu`, build with `USE_CUDA=1`)
+  - `custom`: Runtime pluggable `em_ls_backend_ops_t` vtable (e.g., ScaLAPACK / MKL / MAGMA)
+- **`src/` & `include/` (`libemmod.a` + `em_mod`):**
+  - Unified spatial basis: RWG surface edges, thin-wire interior nodes, and Kirchhoff-conserving wire-to-surface radial attachment rings (integrated in graded Duffy polar coordinates).
+  - Analytical $1/R$ singularity extraction for triangles (Wilton et al., 1984) and thin wires (closed-form reduced kernel), plus distance-adaptive quadrature (Dunavant + Gauss-Jacobi/Legendre conical rules).
+  - Excitations: incident plane wave (illuminating all RWG, wire, and junction bases) or delta-gap voltage sources on wire nodes / wire-to-surface junctions.
+  - Output: basis function weights only (Laguerre coefficients $u_{n,i}$ in CSV/binary and optional reconstructed time-domain current weights $I_n(t)$).
+
+## Configurable Floating-Point Precision (`double` / `float`)
+
+Precision is controlled from a **single header setting** (`EM_USE_FLOAT`) in `packages/linsolve/include/em_ls_precision.h` (mirrored as `em_real_t` by `include/em_precision.h`):
+
+```c
+#ifndef EM_USE_FLOAT
+#define EM_USE_FLOAT 0   /* 0 = double (FP64, default), 1 = float (FP32) */
+#endif
+```
+
+- **Header toggle:** Edit `#define EM_USE_FLOAT 0` -> `1` in `packages/linsolve/include/em_ls_precision.h` and run `make` (both `libem_linsolve.a` and `em-mod` rebuild automatically).
+- **Build-flag override (without editing headers):**
+  ```bash
+  make clean && make PRECISION=float test
+  make clean && make PRECISION=double test
+  ```
+- Switching precision automatically updates all geometry, quadrature, Laguerre recurrence thresholds, matrix assembly, LAPACK/cuSOLVER/cuBLAS API dispatch (`d*`/`D*` vs `s*`/`S*`), and binary output metadata (`real_bytes` = 4 or 8).
+
+## Build & Test
+
+```bash
+# Build linsolve + em_mod CLI (double precision default, auto-detects LAPACK/BLAS)
+make
+
+# Run standalone linsolve tests + full EM-MOD unit, equivalence & physics tests
+make test
+
+# Build and test in single precision (float)
+make clean && make PRECISION=float test
+
+# Build with pure-C CPU solver only (no LAPACK)
+make clean && make USE_LAPACK=0 test
+
+# Build with CUDA cuSOLVER/cuBLAS enabled (on a machine with nvcc)
+make clean && make USE_CUDA=1
+
+# Run AddressSanitizer + UndefinedBehaviorSanitizer checks
+make sanitize
+```
+
+## CLI Usage
+
+```bash
+./build/em_mod --config examples/wire_port_template.cfg --solver lapack
+./build/em_mod --mesh structure.obj --source plane_wave --degree 60 \
+               --out-laguerre weights.csv --out-bin weights.bin \
+               --out-time currents.csv --t-start 0 --t-end 50e-9 --n-times 251
+```
+
+Downstream scattering pattern / visualization tools reconstruct basis current weights directly from the output Laguerre weights $u_{n,i}$:
+$$I_n(t) = \frac{s}{2}\sum_{j=0}^{I} u_{n,j}\big(\phi_j(st) - \phi_{j+2}(st)\big), \qquad \phi_j(x) = e^{-x/2} L_j(x).$$
