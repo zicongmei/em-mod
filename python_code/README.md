@@ -17,7 +17,7 @@ Runs with **zero third-party dependencies** using only the Python 3 standard lib
   - `numpy_scipy_backend.py` — Optional NumPy/SciPy (LAPACK/BLAS) backend.
   - `cupy_cuda_backend.py` — Optional CuPy GPU (cuSOLVER/cuBLAS) backend.
 - `python_code/td_efie_mod/` — Core OOP EM-MOD domain package:
-  - `geometry.py` — `Vec3`, `Triangle`, `WireSegment`, `ConductorMesh` (`.obj` / `.geo` loader, vertex welding).
+  - `geometry.py` — `Vec3`, `Triangle`, `WireSegment`, `ConductorMesh` (Gmsh `.msh` v2.2 & v4.1 ASCII-only loader/exporter with `$PhysicalNames` wire radius parsing, boundary-curve auto-filtering, and vertex welding).
   - `basis.py` — Polymorphic `SpatialBasis` hierarchy (`RwgEdgeBasis`, `WireTriangularBasis`, `WireSurfaceJunctionBasis` with exact KCL) and `BasisSpace`.
   - `laguerre.py` — `ThreeTermLaguerreBasis` (Eqs. 3.1–3.9, App. A Eq. A.15, App. B Eq. B.6 non-singular $L_{k-1}^{(1)}$ small-$R$ kernel, App. C Eq. C.33 `compute_optimal_scale`).
   - `kernels.py` — `WiltonTrianglePotential`, `ThinWirePotential`, `JunctionRayPotential`, and `GalerkinAssembler` (static $\alpha, \beta$ + symmetric fused retarded Green's history [Eqs. 3.19–3.24]).
@@ -51,7 +51,7 @@ EM_USE_FLOAT=1 PYTHONPATH=python_code python3 -m unittest discover -s python_cod
 # Core math, basis KCL/SPD, fused-vs-Eq.(3.18) solver, and FD-MoM+IDFT physics tests
 PYTHONPATH=python_code python3 -m unittest discover -s python_code/tests -v
 
-# CLI on shared examples/
-PYTHONPATH=python_code python3 -m td_efie_mod --config examples/planewave_template.cfg \
-  --max-degree 30 --out-laguerre-csv /tmp/py_plate.csv --out-time-csv /tmp/py_plate_t.csv --verbose
+# CLI on shared examples/ (all parameters live in the .cfg file)
+PYTHONPATH=python_code python3 -m td_efie_mod examples/planewave_template.cfg
+PYTHONPATH=python_code python3 -m td_efie_mod --config examples/wire_port_template.cfg
 ```

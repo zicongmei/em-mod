@@ -8,19 +8,17 @@
 #include <string>
 #include <vector>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 namespace {
 
 void print_usage(const char* prog) {
-    std::cout << "Usage: " << prog << " --config <job.cfg> [overrides]\n"
-              << "Overrides:\n"
-              << "  --mesh <path>              Override input PEC mesh (.obj/.geo)\n"
-              << "  --solver <name>            Linear solver backend (auto|cpu|lapack|cuda)\n"
-              << "  --max-degree <I>           Maximum Laguerre degree\n"
-              << "  --scale-s <s>              Laguerre scaling factor (<=0 for Appendix C s_opt)\n"
-              << "  --out-laguerre-csv <path>  Output Laguerre basis weights CSV\n"
-              << "  --out-laguerre-bin <path>  Output Laguerre basis weights binary\n"
-              << "  --out-time-csv <path>      Output reconstructed basis current weights CSV\n"
-              << "  --verbose                  Print solver summary\n";
+    std::cout << "Usage: " << prog << " <job.cfg>\n"
+              << "       " << prog << " --config <job.cfg>\n"
+              << "All mesh (Gmsh .msh), excitation, solver, and output parameters "
+              << "must be specified in the config file.\n";
 }
 
 }  // namespace
@@ -28,62 +26,32 @@ void print_usage(const char* prog) {
 int main(int argc, char** argv) {
     try {
         std::string config_path;
-        std::string mesh_override, solver_override, out_lag_csv, out_lag_bin, out_time_csv;
-        int max_deg_override = -1;
-        double scale_override = -1.0;
-        bool has_scale_override = false;
-        bool verbose = false;
-
-        for (int i = 1; i < argc; ++i) {
-            std::string arg = argv[i];
-            auto next_arg = [&](const char* flag) -> std::string {
-                if (i + 1 >= argc) {
-                    throw std::invalid_argument(std::string("Missing value after ") + flag);
-                }
-                return argv[++i];
-            };
-
+        if (argc == 2) {
+            std::string arg = argv[1];
             if (arg == "-h" || arg == "--help") {
                 print_usage(argv[0]);
                 return 0;
-            } else if (arg == "--config" || arg == "-c") {
-                config_path = next_arg("--config");
-            } else if (arg == "--mesh") {
-                mesh_override = next_arg("--mesh");
-            } else if (arg == "--solver") {
-                solver_override = next_arg("--solver");
-            } else if (arg == "--max-degree") {
-                max_deg_override = std::stoi(next_arg("--max-degree"));
-            } else if (arg == "--scale-s") {
-                scale_override = std::stod(next_arg("--scale-s"));
-                has_scale_override = true;
-            } else if (arg == "--out-laguerre-csv") {
-                out_lag_csv = next_arg("--out-laguerre-csv");
-            } else if (arg == "--out-laguerre-bin") {
-                out_lag_bin = next_arg("--out-laguerre-bin");
-            } else if (arg == "--out-time-csv") {
-                out_time_csv = next_arg("--out-time-csv");
-            } else if (arg == "--verbose" || arg == "-v") {
-                verbose = true;
-            } else {
-                throw std::invalid_argument("Unknown option: " + arg);
             }
-        }
-
-        if (config_path.empty()) {
+            if (!arg.empty() && arg[0] == '-') {
+                throw std::invalid_argument(
+                    "Unknown option '" + arg +
+                    "'. Pass only a config file; set all parameters inside the .cfg file.");
+            }
+            config_path = arg;
+        } else if (argc == 3 &&
+                   (std::string(argv[1]) == "--config" || std::string(argv[1]) == "-c")) {
+            config_path = argv[2];
+        } else {
             print_usage(argv[0]);
             return 1;
         }
 
-        mod_em::JobConfig cfg = mod_em::JobConfig::load_from_file(config_path);
-        if (!mesh_override.empty()) cfg.mesh_path = mesh_override;
-        if (!solver_override.empty()) cfg.solver_opts.linear_backend = solver_override;
-        if (max_deg_override >= 0) cfg.solver_opts.max_degree = static_cast<std::size_t>(max_deg_override);
-        if (has_scale_override) cfg.solver_opts.scale_s = scale_override;
-        if (!out_lag_csv.empty()) cfg.out_laguerre_csv = out_lag_csv;
-        if (!out_lag_bin.empty()) cfg.out_laguerre_bin = out_lag_bin;
-        if (!out_time_csv.empty()) cfg.out_time_csv = out_time_csv;
-        cfg.solver_opts.verbose = verbose;
+        const mod_em::JobConfig cfg = mod_em::JobConfig::load_from_file(config_path);
+#ifdef _OPENMP
+        if (cfg.threads > 0) {
+            omp_set_num_threads(cfg.threads);
+        }
+#endif
 
         const auto t_start = std::chrono::steady_clock::now();
         const mod_em::ConductorMesh mesh =

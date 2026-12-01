@@ -46,14 +46,12 @@ int em_geom_add_wire_seg(em_geom_t *g, int v0, int v1, em_real_t radius);
 
 int em_geom_finalize(em_geom_t *g, em_real_t weld_tol);
 
-int em_geom_load_obj(const char *path, em_real_t default_wire_radius,
-                     em_real_t weld_tol, em_geom_t *out);
-int em_geom_load_geo(const char *path, em_real_t default_wire_radius,
+int em_geom_load_msh(const char *path, em_real_t default_wire_radius,
                      em_real_t weld_tol, em_geom_t *out);
 int em_geom_load(const char *path, em_real_t default_wire_radius,
                  em_real_t weld_tol, em_geom_t *out);
 
-int em_geom_save_obj(const em_geom_t *g, const char *path);
+int em_geom_save_msh(const em_geom_t *g, const char *path);
 
 int em_geom_make_plate(em_real_t width_x, em_real_t width_y, int nx, int ny,
                        em_real_t z0, em_geom_t *out);

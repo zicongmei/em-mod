@@ -14,6 +14,7 @@ Implements the 3-term associated Laguerre temporal basis and fused Green's funct
   - `cuda`: NVIDIA cuSOLVER / cuBLAS (`backend_cuda.cu`, build with `USE_CUDA=1`)
   - `custom`: Runtime pluggable `em_ls_backend_ops_t` vtable (e.g., ScaLAPACK / MKL / MAGMA)
 - **`src/` & `include/` (`libemmod.a` + `em_mod`):**
+  - Input mesh format: **Gmsh `.msh` (v2.2 and v4.1 ASCII only)** with `$PhysicalNames` wire-radius support (e.g., `"wire_r=0.002"`) and automatic filtering of untagged surface-boundary 1D curves.
   - Unified spatial basis: RWG surface edges, thin-wire interior nodes, and Kirchhoff-conserving wire-to-surface radial attachment rings (integrated in graded Duffy polar coordinates).
   - Analytical $1/R$ singularity extraction for triangles (Wilton et al., 1984) and thin wires (closed-form reduced kernel), plus distance-adaptive quadrature (Dunavant + Gauss-Jacobi/Legendre conical rules).
   - Excitations: incident plane wave (illuminating all RWG, wire, and junction bases) or delta-gap voltage sources on wire nodes / wire-to-surface junctions.
@@ -61,11 +62,11 @@ make sanitize
 
 ## CLI Usage
 
+All simulation parameters (`mesh`, `wire_radius`, `source`, `waveform`, `max_degree`, `scale_s`, `solver`, `threads`, `verbose`, and output paths/time grid) are configured in a `.cfg` file (see `examples/planewave_template.cfg` and `examples/wire_port_template.cfg`):
+
 ```bash
-./build/em_mod --config examples/wire_port_template.cfg --solver lapack
-./build/em_mod --mesh structure.obj --source plane_wave --degree 60 \
-               --out-laguerre weights.csv --out-bin weights.bin \
-               --out-time currents.csv --t-start 0 --t-end 50e-9 --n-times 251
+./build/em_mod ../examples/planewave_template.cfg
+./build/em_mod --config ../examples/wire_port_template.cfg
 ```
 
 Downstream scattering pattern / visualization tools reconstruct basis current weights directly from the output Laguerre weights $u_{n,i}$:

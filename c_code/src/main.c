@@ -124,7 +124,8 @@ static int apply_kv(app_config_t *c, const char *key, const char *val) {
         return parse_vec3(val, &c->E0);
     } else if (strcasecmp(key, "r_ref") == 0) {
         return parse_vec3(val, &c->r_ref);
-    } else if (strcasecmp(key, "port_basis") == 0) {
+    } else if (strcasecmp(key, "port_basis") == 0 ||
+               strcasecmp(key, "port_index") == 0) {
         c->port_basis_idx = atoi(val);
     } else if (strcasecmp(key, "port_pos") == 0) {
         c->has_port_pos = 1;
@@ -135,11 +136,14 @@ static int apply_kv(app_config_t *c, const char *key, const char *val) {
         if (strcasecmp(val, "gaussian") == 0) c->wave_type = EM_WAVE_GAUSSIAN;
         else if (strcasecmp(val, "gaussian_deriv") == 0)
             c->wave_type = EM_WAVE_GAUSSIAN_DERIV;
-        else if (strcasecmp(val, "mod_gaussian") == 0)
+        else if (strcasecmp(val, "mod_gaussian") == 0 ||
+                 strcasecmp(val, "modulated_gaussian") == 0)
             c->wave_type = EM_WAVE_MOD_GAUSSIAN;
         else if (strcasecmp(val, "triangular") == 0)
             c->wave_type = EM_WAVE_TRIANGULAR;
-        else if (strcasecmp(val, "sampled") == 0)
+        else if (strcasecmp(val, "sampled") == 0 ||
+                 strcasecmp(val, "tabulated_spline") == 0 ||
+                 strcasecmp(val, "tpulse") == 0)
             c->wave_type = EM_WAVE_SAMPLED;
         else return -1;
     } else if (strcasecmp(key, "amplitude") == 0) {
@@ -148,17 +152,20 @@ static int apply_kv(app_config_t *c, const char *key, const char *val) {
         c->t0 = EM_R(atof(val));
     } else if (strcasecmp(key, "sigma") == 0) {
         c->sigma = EM_R(atof(val));
-    } else if (strcasecmp(key, "f0") == 0) {
+    } else if (strcasecmp(key, "f0") == 0 ||
+               strcasecmp(key, "center_freq") == 0) {
         c->f0 = EM_R(atof(val));
     } else if (strcasecmp(key, "t_start_wave") == 0) {
         c->t_start_wave = EM_R(atof(val));
     } else if (strcasecmp(key, "t_end_wave") == 0) {
         c->t_end_wave = EM_R(atof(val));
-    } else if (strcasecmp(key, "wave_file") == 0) {
+    } else if (strcasecmp(key, "wave_file") == 0 ||
+               strcasecmp(key, "pulse_file") == 0) {
         snprintf(c->wave_file, sizeof(c->wave_file), "%s", val);
     } else if (strcasecmp(key, "wave_time_scale") == 0) {
         c->wave_time_scale = EM_R(atof(val));
-    } else if (strcasecmp(key, "max_degree") == 0) {
+    } else if (strcasecmp(key, "max_degree") == 0 ||
+               strcasecmp(key, "degree") == 0) {
         c->mod_cfg.max_degree = atoi(val);
     } else if (strcasecmp(key, "scale_s") == 0) {
         c->mod_cfg.s = EM_R(atof(val));
@@ -180,6 +187,16 @@ static int apply_kv(app_config_t *c, const char *key, const char *val) {
         }
     } else if (strcasecmp(key, "threads") == 0) {
         c->mod_cfg.num_threads = atoi(val);
+    } else if (strcasecmp(key, "verbose") == 0) {
+        if (strcasecmp(val, "1") == 0 || strcasecmp(val, "true") == 0 ||
+            strcasecmp(val, "yes") == 0 || strcasecmp(val, "on") == 0) {
+            c->mod_cfg.verbose = 1;
+        } else if (strcasecmp(val, "0") == 0 || strcasecmp(val, "false") == 0 ||
+                   strcasecmp(val, "no") == 0 || strcasecmp(val, "off") == 0) {
+            c->mod_cfg.verbose = 0;
+        } else {
+            return -1;
+        }
     } else if (strcasecmp(key, "out_laguerre_csv") == 0) {
         snprintf(c->out_laguerre_csv, sizeof(c->out_laguerre_csv), "%s", val);
     } else if (strcasecmp(key, "out_laguerre_bin") == 0) {
@@ -234,83 +251,47 @@ static int load_cfg_file(const char *path, app_config_t *c) {
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
-            "Usage: %s [options]  (compiled precision: %s)\n"
-            "  --config <file.cfg>          Load key=value config file\n"
-            "  --mesh <file.obj|file.geo>   Input PEC mesh (triangles and/or wires)\n"
-            "  --wire-radius <meters>       Default thin-wire radius (default 1e-3)\n"
-            "  --source <plane_wave|wire_voltage>\n"
-            "  --solver <auto|cpu|lapack|cuda>\n"
-            "  --degree <I>                 Highest Laguerre degree (default 60)\n"
-            "  --scale-s <s>                Laguerre scaling factor (<=0 for auto s_opt)\n"
-            "  --threads <T>                OpenMP threads (0 = runtime default)\n"
-            "  --out-laguerre <file.csv>    Output Laguerre weights CSV\n"
-            "  --out-bin <file.bin>         Output Laguerre weights binary\n"
-            "  --out-time <file.csv>        Output reconstructed time-domain weights I_n(t)\n"
-            "  --t-start <s> --t-end <s> --n-times <K>\n"
-            "  --quiet                      Suppress progress logs\n",
-            prog, EM_REAL_NAME);
+            "Usage: %s <job.cfg>   (compiled precision: %s)\n"
+            "       %s --config <job.cfg>\n"
+            "All mesh (Gmsh .msh), excitation, solver, and output parameters "
+            "must be specified in the config file.\n",
+            prog, EM_REAL_NAME, prog);
 }
 
 int main(int argc, char **argv) {
-    app_config_t cfg;
-    app_config_default(&cfg);
-
-    /* Pass 1: load --config first so CLI flags override it */
-    for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+    const char *config_path = NULL;
+    if (argc == 2) {
+        if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
             print_usage(argv[0]);
             return 0;
         }
-        if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
-            if (load_cfg_file(argv[++i], &cfg) != 0) {
-                return 1;
-            }
-        }
-    }
-
-    /* Pass 2: apply CLI overrides */
-    for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
-            ++i;
-        } else if (strcmp(argv[i], "--mesh") == 0 && i + 1 < argc) {
-            apply_kv(&cfg, "mesh", argv[++i]);
-        } else if (strcmp(argv[i], "--wire-radius") == 0 && i + 1 < argc) {
-            apply_kv(&cfg, "wire_radius", argv[++i]);
-        } else if (strcmp(argv[i], "--source") == 0 && i + 1 < argc) {
-            if (apply_kv(&cfg, "source", argv[++i]) != 0) return 1;
-        } else if (strcmp(argv[i], "--solver") == 0 && i + 1 < argc) {
-            if (apply_kv(&cfg, "solver", argv[++i]) != 0) return 1;
-        } else if (strcmp(argv[i], "--degree") == 0 && i + 1 < argc) {
-            apply_kv(&cfg, "max_degree", argv[++i]);
-        } else if (strcmp(argv[i], "--scale-s") == 0 && i + 1 < argc) {
-            apply_kv(&cfg, "scale_s", argv[++i]);
-        } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
-            apply_kv(&cfg, "threads", argv[++i]);
-        } else if (strcmp(argv[i], "--out-laguerre") == 0 && i + 1 < argc) {
-            apply_kv(&cfg, "out_laguerre_csv", argv[++i]);
-        } else if (strcmp(argv[i], "--out-bin") == 0 && i + 1 < argc) {
-            apply_kv(&cfg, "out_laguerre_bin", argv[++i]);
-        } else if (strcmp(argv[i], "--out-time") == 0 && i + 1 < argc) {
-            apply_kv(&cfg, "out_time_csv", argv[++i]);
-        } else if (strcmp(argv[i], "--t-start") == 0 && i + 1 < argc) {
-            apply_kv(&cfg, "out_t_start", argv[++i]);
-        } else if (strcmp(argv[i], "--t-end") == 0 && i + 1 < argc) {
-            apply_kv(&cfg, "out_t_end", argv[++i]);
-        } else if (strcmp(argv[i], "--n-times") == 0 && i + 1 < argc) {
-            apply_kv(&cfg, "out_n_times", argv[++i]);
-        } else if (strcmp(argv[i], "--quiet") == 0) {
-            cfg.mod_cfg.verbose = 0;
-        } else {
-            fprintf(stderr, "Unknown or incomplete option: %s\n", argv[i]);
+        if (argv[1][0] == '-') {
+            fprintf(stderr,
+                    "Error: unknown option '%s'. Pass only a config file; "
+                    "set all parameters inside the .cfg file.\n",
+                    argv[1]);
             print_usage(argv[0]);
             return 1;
         }
+        config_path = argv[1];
+    } else if (argc == 3 &&
+               (strcmp(argv[1], "--config") == 0 || strcmp(argv[1], "-c") == 0)) {
+        config_path = argv[2];
+    } else {
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    app_config_t cfg;
+    app_config_default(&cfg);
+    if (load_cfg_file(config_path, &cfg) != 0) {
+        return 1;
     }
 
     if (cfg.mesh_path[0] == '\0') {
         fprintf(stderr,
-                "Error: input mesh file is required (--mesh or mesh= in config).\n");
-        print_usage(argv[0]);
+                "Error: config file '%s' must specify 'mesh = <file.msh>'.\n",
+                config_path);
         return 1;
     }
 

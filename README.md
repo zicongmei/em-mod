@@ -8,7 +8,11 @@ Three independent implementations (**C11**, **Object-Oriented C++17**, and **Obj
 
 ## Shared Capabilities Across All Three Implementations
 
-- **PEC structures only**, loaded from pre-existing triangle + thin-wire meshes (`.obj` or `.geo`/`.tri`).
+- **PEC structures only**, loaded exclusively from **Gmsh `.msh`** ASCII meshes (**v2.2** and **v4.1**):
+  - Triangles (`elemType = 2`) and quads (`elemType = 3`, auto-split into 2 triangles) form PEC surfaces; 1D line elements (`elemType = 1`) form thin wires.
+  - Per-wire radii can be encoded directly in 1D `$PhysicalNames` (e.g., `Physical Curve("wire_r=0.002")`), falling back to `--wire-radius` / `wire_radius`.
+  - Surface-boundary 1D curves emitted by Gmsh along triangle edges are automatically ignored unless tagged in an explicit wire physical group (`wire`, `dipole`, `monopole`, `helix`, `rod`, `antenna`, `r=`, `radius=`).
+  - Ready-to-edit Gmsh CAD source scripts (`examples/*.geo`) are provided to regenerate or refine meshes via `gmsh -2 -format msh41`.
 - **Unified spatial basis discretization**:
   - Rao–Wilton–Glisson (**RWG**) surface edge basis functions (Ch. 2 Eqs. 2.12–2.15).
   - **Piecewise triangular** thin-wire basis functions with reduced kernel $R_a = \sqrt{|\mathbf{r} - \mathbf{r}'|^2 + a^2}$ (Ch. 2 Eqs. 2.8–2.11).
@@ -32,19 +36,20 @@ Three independent implementations (**C11**, **Object-Oriented C++17**, and **Obj
 | [`c_code/`](c_code/README.md) | Procedural C11 + OpenMP | `c_code/packages/linsolve/` (CPU, LAPACK/BLAS, CUDA, custom vtable) | `c_code/packages/linsolve/include/em_ls_precision.h` (`EM_USE_FLOAT 0`) |
 | [`cpp_code/`](cpp_code/README.md) | From-scratch Object-Oriented C++17 + OpenMP | `cpp_code/linalg/` (`LinearSolver` & `MatrixOperator` ABCs, `BackendRegistry`, CPU, LAPACK, CUDA) | `cpp_code/linalg/include/linalg/precision.hpp` (`LINALG_USE_FLOAT 0`) |
 | [`python_code/`](python_code/README.md) | From-scratch Object-Oriented Python 3 (zero required third-party deps) | `python_code/linalg/` (`LinearSolver` & `MatrixOperator` ABCs, `BackendRegistry`, pure Python, optional NumPy/SciPy & CuPy CUDA) | `python_code/linalg/config.py` (`USE_SINGLE_PRECISION = False`) |
-| `examples/` | Shared pre-existing meshes, configs, and reference weight CSVs | `plate.obj`, `monopole_plate.obj`, `planewave_template.cfg`, `wire_port_template.cfg`, `plate_weights_laguerre.csv`, `plate_weights_time.csv`, `monopole_weights_laguerre.csv`, `monopole_weights_time.csv` | — |
+| `examples/` | Shared Gmsh meshes, CAD scripts, configs, and reference weight CSVs | `plate.msh`, `plate.geo`, `monopole_plate.msh`, `monopole_plate.geo`, `planewave_template.cfg`, `wire_port_template.cfg`, `plate_weights_laguerre.csv`, `plate_weights_time.csv`, `monopole_weights_laguerre.csv`, `monopole_weights_time.csv` | — |
 
 ---
 
 ## Quick Start
+
+All mesh (`Gmsh .msh`), excitation, solver (`max_degree`, `scale_s`, `solver`, `threads`, `verbose`), and output parameters are specified strictly in a `.cfg` file (no parameter override flags on the CLI).
 
 ### 1. C11 (`c_code/`)
 
 ```bash
 make -C c_code -j8 test
 make -C c_code PRECISION=float test
-./c_code/build/em_mod --config examples/planewave_template.cfg \
-  --out-laguerre /tmp/c_plate.csv --out-time /tmp/c_plate_t.csv
+./c_code/build/em_mod examples/planewave_template.cfg
 ```
 
 ### 2. Object-Oriented C++17 (`cpp_code/`)
@@ -52,8 +57,7 @@ make -C c_code PRECISION=float test
 ```bash
 make -C cpp_code -j8 test
 make -C cpp_code PRECISION=float test
-./cpp_code/build/em_mod_cpp --config examples/wire_port_template.cfg \
-  --out-laguerre-csv /tmp/cpp_mono.csv --out-time-csv /tmp/cpp_mono_t.csv
+./cpp_code/build/em_mod_cpp examples/wire_port_template.cfg
 ```
 
 ### 3. Object-Oriented Python 3 (`python_code/`)
@@ -62,6 +66,5 @@ make -C cpp_code PRECISION=float test
 PYTHONPATH=python_code python3 -m unittest discover -s python_code/linalg/tests -v
 EM_USE_FLOAT=1 PYTHONPATH=python_code python3 -m unittest discover -s python_code/linalg/tests -v
 PYTHONPATH=python_code python3 -m unittest discover -s python_code/tests -v
-PYTHONPATH=python_code python3 -m td_efie_mod --config examples/planewave_template.cfg \
-  --max-degree 30 --out-laguerre-csv /tmp/py_plate.csv --out-time-csv /tmp/py_plate_t.csv
+PYTHONPATH=python_code python3 -m td_efie_mod examples/planewave_template.cfg
 ```

@@ -5,7 +5,6 @@
 *.o
 *.ko
 *.obj
-!examples/*.obj
 *.elf
 
 # Linker output

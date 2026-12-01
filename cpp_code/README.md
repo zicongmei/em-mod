@@ -7,7 +7,7 @@ A standalone, from-scratch Object-Oriented C++17 implementation of the **Improve
 
 ## Scope & Architecture
 
-- **PEC structures only** loaded from pre-existing meshes (`.obj` or `.geo`/`.tri`).
+- **PEC structures only** loaded exclusively from **Gmsh `.msh`** ASCII meshes (**v2.2** and **v4.1**), supporting `$PhysicalNames` wire radii (e.g., `"wire_r=0.002"`) and automatic filtering of untagged surface-boundary 1D curves.
 - **Unified polymorphic spatial basis hierarchy (`SpatialBasis`)**:
   - `RwgBasis` — Rao–Wilton–Glisson surface edge bases (Ch. 2 Eqs. 2.12–2.15).
   - `WireTriangularBasis` — Piecewise triangular thin-wire bases (Ch. 2 Eqs. 2.8–2.11).
@@ -50,12 +50,9 @@ make sanitize                # AddressSanitizer + UndefinedBehaviorSanitizer che
 
 ## CLI Usage
 
-Run from repository root using shared `examples/`:
+All mesh (`Gmsh .msh`), excitation, solver (`max_degree`, `scale_s`, `solver`, `threads`, `verbose`), and output parameters are configured inside a `.cfg` file. Run from the repository root using shared `examples/`:
 
 ```bash
-./cpp_code/build/em_mod_cpp --config examples/planewave_template.cfg \
-  --out-laguerre-csv /tmp/plate_lag.csv --out-time-csv /tmp/plate_time.csv --verbose
-
-./cpp_code/build/em_mod_cpp --config examples/wire_port_template.cfg \
-  --out-laguerre-csv /tmp/mono_lag.csv --out-time-csv /tmp/mono_time.csv --verbose
+./cpp_code/build/em_mod_cpp examples/planewave_template.cfg
+./cpp_code/build/em_mod_cpp --config examples/wire_port_template.cfg
 ```

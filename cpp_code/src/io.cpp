@@ -1,6 +1,7 @@
 #include "mod_em/io.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
@@ -27,6 +28,15 @@ Vec3 parse_vec3(const std::string& val) {
         throw std::invalid_argument("Invalid Vec3 specification: '" + val + "'");
     }
     return Vec3(x, y, z);
+}
+
+bool parse_bool(const std::string& val) {
+    std::string low = val;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (low == "1" || low == "true" || low == "yes" || low == "on") return true;
+    if (low == "0" || low == "false" || low == "no" || low == "off") return false;
+    throw std::invalid_argument("Invalid boolean specification: '" + val + "'");
 }
 
 }  // namespace
@@ -61,7 +71,7 @@ JobConfig JobConfig::load_from_file(const std::string& path) {
         else if (key == "port_pos") {
             cfg.port_by_index = false;
             cfg.port_pos = parse_vec3(val);
-        } else if (key == "port_index") {
+        } else if (key == "port_index" || key == "port_basis") {
             cfg.port_by_index = true;
             cfg.port_index = static_cast<std::size_t>(std::stoull(val));
         } else if (key == "port_weight") cfg.port_weight = std::stod(val);
@@ -72,13 +82,22 @@ JobConfig JobConfig::load_from_file(const std::string& path) {
         else if (key == "width_lm" || key == "T_lm") cfg.width_lm = std::stod(val);
         else if (key == "center_freq" || key == "f0") cfg.center_freq = std::stod(val);
         else if (key == "duration") cfg.duration = std::stod(val);
-        else if (key == "pulse_file") cfg.pulse_file = val;
-        else if (key == "max_degree") cfg.solver_opts.max_degree = static_cast<std::size_t>(std::stoull(val));
+        else if (key == "pulse_file" || key == "wave_file") cfg.pulse_file = val;
+        else if (key == "max_degree" || key == "degree") cfg.solver_opts.max_degree = static_cast<std::size_t>(std::stoull(val));
         else if (key == "scale_s") cfg.solver_opts.scale_s = std::stod(val);
         else if (key == "solver") cfg.solver_opts.linear_backend = val;
+        else if (key == "threads") cfg.threads = std::stoi(val);
+        else if (key == "verbose") cfg.solver_opts.verbose = parse_bool(val);
         else if (key == "quad_tri_far") cfg.solver_opts.quadrature.tri_far_points = static_cast<std::size_t>(std::stoull(val));
         else if (key == "quad_tri_near") cfg.solver_opts.quadrature.tri_near_points = static_cast<std::size_t>(std::stoull(val));
         else if (key == "quad_tri_self") cfg.solver_opts.quadrature.tri_self_points = static_cast<std::size_t>(std::stoull(val));
+        else if (key == "quad_wire_far") cfg.solver_opts.quadrature.wire_quad_order = static_cast<std::size_t>(std::stoull(val));
+        else if (key == "quad_wire_near") cfg.solver_opts.quadrature.wire_near_order = static_cast<std::size_t>(std::stoull(val));
+        else if (key == "quad_junc_duffy") {
+            const auto q = static_cast<std::size_t>(std::stoull(val));
+            cfg.solver_opts.quadrature.junction_radial_order = q;
+            cfg.solver_opts.quadrature.junction_angle_order = q;
+        }
         else if (key == "out_laguerre_csv") cfg.out_laguerre_csv = val;
         else if (key == "out_laguerre_bin") cfg.out_laguerre_bin = val;
         else if (key == "out_time_csv") cfg.out_time_csv = val;

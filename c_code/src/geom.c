@@ -300,237 +300,745 @@ int em_geom_finalize(em_geom_t *g, em_real_t weld_tol) {
     return EM_OK;
 }
 
-static int parse_obj_index(const char *tok, size_t num_verts, int *out_idx) {
-    char *end = NULL;
-    long v = strtol(tok, &end, 10);
-    if (end == tok || v == 0) return EM_ERR_PARSE;
-    long idx = (v > 0) ? (v - 1) : ((long)num_verts + v);
-    if (idx < 0 || (size_t)idx >= num_verts) return EM_ERR_PARSE;
-    *out_idx = (int)idx;
-    return EM_OK;
+typedef struct {
+    int dim;
+    int tag;
+    double wire_radius;
+    int is_explicit_wire;
+} msh_phys_t;
+
+typedef struct {
+    int entity_tag;
+    int phys_tag;
+} msh_curve_ent_t;
+
+typedef struct {
+    long long node_tag;
+    int vert_idx;
+} msh_node_map_t;
+
+typedef struct {
+    int v0, v1;
+    int phys_tag;
+} msh_cand_line_t;
+
+typedef struct {
+    int a, b;
+} msh_edge_t;
+
+static int cmp_node_map(const void *pa, const void *pb) {
+    long long a = ((const msh_node_map_t *)pa)->node_tag;
+    long long b = ((const msh_node_map_t *)pb)->node_tag;
+    return (a > b) - (a < b);
 }
 
-int em_geom_load_obj(const char *path, em_real_t default_wire_radius,
-                     em_real_t weld_tol, em_geom_t *out) {
-    if (!path || !out) return EM_ERR_INVALID_ARG;
-    FILE *fp = fopen(path, "r");
-    if (!fp) return EM_ERR_IO;
-
-    em_geom_init(out);
-    em_real_t wire_radius =
-        (default_wire_radius > EM_R(0.0)) ? default_wire_radius : EM_R(1e-3);
-    char line[1024];
-
-    while (fgets(line, sizeof(line), fp)) {
-        char *p = line;
-        while (*p && isspace((unsigned char)*p)) ++p;
-        if (*p == '\0') continue;
-
-        if (*p == '#') {
-            char key[64];
-            double rval = 0.0;
-            if (sscanf(p + 1, "%63s %lf", key, &rval) == 2 &&
-                strcasecmp(key, "wire_radius") == 0 && rval > 0.0) {
-                wire_radius = EM_R(rval);
-            }
-            continue;
-        }
-
-        if (p[0] == 'v' && isspace((unsigned char)p[1])) {
-            double x, y, z;
-            if (sscanf(p + 1, "%lf %lf %lf", &x, &y, &z) != 3) {
-                fclose(fp);
-                em_geom_free(out);
-                return EM_ERR_PARSE;
-            }
-            if (em_geom_add_vertex(out, vec3_make(EM_R(x), EM_R(y), EM_R(z))) <
-                0) {
-                fclose(fp);
-                em_geom_free(out);
-                return EM_ERR_ALLOC;
-            }
-        } else if (p[0] == 'f' && isspace((unsigned char)p[1])) {
-            int poly[64];
-            int count = 0;
-            char *q = p + 1;
-            while (*q && count < 64) {
-                while (*q && isspace((unsigned char)*q)) ++q;
-                if (!*q || *q == '#') break;
-                char *start = q;
-                while (*q && !isspace((unsigned char)*q)) ++q;
-                if (parse_obj_index(start, out->num_verts, &poly[count]) !=
-                    EM_OK) {
-                    fclose(fp);
-                    em_geom_free(out);
-                    return EM_ERR_PARSE;
-                }
-                ++count;
-            }
-            if (count < 3) {
-                fclose(fp);
-                em_geom_free(out);
-                return EM_ERR_PARSE;
-            }
-            for (int k = 1; k + 1 < count; ++k) {
-                if (em_geom_add_triangle(out, poly[0], poly[k], poly[k + 1]) <
-                    0) {
-                    fclose(fp);
-                    em_geom_free(out);
-                    return EM_ERR_GEOM;
-                }
-            }
-        } else if (p[0] == 'l' && isspace((unsigned char)p[1])) {
-            int poly[256];
-            int count = 0;
-            char *q = p + 1;
-            while (*q && count < 256) {
-                while (*q && isspace((unsigned char)*q)) ++q;
-                if (!*q || *q == '#') break;
-                char *start = q;
-                while (*q && !isspace((unsigned char)*q)) ++q;
-                if (parse_obj_index(start, out->num_verts, &poly[count]) !=
-                    EM_OK) {
-                    fclose(fp);
-                    em_geom_free(out);
-                    return EM_ERR_PARSE;
-                }
-                ++count;
-            }
-            for (int k = 0; k + 1 < count; ++k) {
-                if (em_geom_add_wire_seg(out, poly[k], poly[k + 1],
-                                         wire_radius) < 0) {
-                    fclose(fp);
-                    em_geom_free(out);
-                    return EM_ERR_GEOM;
-                }
-            }
-        }
+static int lookup_node_tag(const msh_node_map_t *map, size_t n,
+                           long long tag) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (map[mid].node_tag == tag) return map[mid].vert_idx;
+        if (map[mid].node_tag < tag) lo = mid + 1;
+        else hi = mid;
     }
-
-    fclose(fp);
-    int rc = em_geom_finalize(out, weld_tol);
-    if (rc != EM_OK) em_geom_free(out);
-    return rc;
+    return -1;
 }
 
-static int next_data_line(FILE *fp, char *buf, size_t sz) {
-    while (fgets(buf, (int)sz, fp)) {
-        char *p = buf;
-        while (*p && isspace((unsigned char)*p)) ++p;
-        if (*p != '\0' && *p != '#') return 1;
+static int cmp_msh_edge(const void *pa, const void *pb) {
+    const msh_edge_t *ea = (const msh_edge_t *)pa;
+    const msh_edge_t *eb = (const msh_edge_t *)pb;
+    if (ea->a != eb->a) return (ea->a > eb->a) - (ea->a < eb->a);
+    return (ea->b > eb->b) - (ea->b < eb->b);
+}
+
+static int edge_in_tris(const msh_edge_t *edges, size_t n_edges, int u, int v) {
+    msh_edge_t key;
+    key.a = (u < v) ? u : v;
+    key.b = (u < v) ? v : u;
+    size_t lo = 0, hi = n_edges;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int c = cmp_msh_edge(&edges[mid], &key);
+        if (c == 0) return 1;
+        if (c < 0) lo = mid + 1;
+        else hi = mid;
     }
     return 0;
 }
 
-int em_geom_load_geo(const char *path, em_real_t default_wire_radius,
+static int ci_contains(const char *haystack, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return 1;
+    for (const char *p = haystack; *p; ++p) {
+        size_t k = 0;
+        while (k < nlen && p[k] &&
+               tolower((unsigned char)p[k]) ==
+                   tolower((unsigned char)needle[k])) {
+            ++k;
+        }
+        if (k == nlen) return 1;
+    }
+    return 0;
+}
+
+static void parse_phys_wire_meta(const char *name, double *out_radius,
+                                 int *out_explicit_wire) {
+    *out_radius = 0.0;
+    *out_explicit_wire = 0;
+    if (!name) return;
+
+    if (ci_contains(name, "wire") || ci_contains(name, "dipole") ||
+        ci_contains(name, "monopole") || ci_contains(name, "helix") ||
+        ci_contains(name, "rod") || ci_contains(name, "antenna") ||
+        ci_contains(name, "radius=") || ci_contains(name, "r=")) {
+        *out_explicit_wire = 1;
+    }
+
+    /* Extract wire radius from tokens like radius=0.002 or r=0.002 */
+    for (const char *p = name; *p; ++p) {
+        const char *num = NULL;
+        if (strncasecmp(p, "radius=", 7) == 0) {
+            num = p + 7;
+        } else if ((tolower((unsigned char)p[0]) == 'r' && p[1] == '=') &&
+                   (p == name || !isalnum((unsigned char)p[-1]))) {
+            num = p + 2;
+        }
+        if (num) {
+            char *end = NULL;
+            double v = strtod(num, &end);
+            if (end != num && v > 0.0) {
+                *out_radius = v;
+                *out_explicit_wire = 1;
+                break;
+            }
+        }
+    }
+}
+
+static int msh_skip_section(FILE *fp, const char *end_tag) {
+    char line[1024];
+    while (fgets(line, sizeof(line), fp)) {
+        char *p = line;
+        while (*p && isspace((unsigned char)*p)) ++p;
+        if (strncmp(p, end_tag, strlen(end_tag)) == 0) return EM_OK;
+    }
+    return EM_ERR_PARSE;
+}
+
+static int msh_read_nonempty(FILE *fp, char *buf, size_t sz) {
+    while (fgets(buf, (int)sz, fp)) {
+        char *p = buf;
+        while (*p && isspace((unsigned char)*p)) ++p;
+        if (*p != '\0') return 1;
+    }
+    return 0;
+}
+
+int em_geom_load_msh(const char *path, em_real_t default_wire_radius,
                      em_real_t weld_tol, em_geom_t *out) {
     if (!path || !out) return EM_ERR_INVALID_ARG;
     FILE *fp = fopen(path, "r");
     if (!fp) return EM_ERR_IO;
 
     em_geom_init(out);
-    char line[512];
-    if (!next_data_line(fp, line, sizeof(line))) {
-        fclose(fp);
-        return EM_ERR_PARSE;
-    }
-
-    size_t nv = 0, nt = 0, ns = 0;
     double r_def =
         (default_wire_radius > EM_R(0.0)) ? (double)default_wire_radius : 1e-3;
-    if (sscanf(line, "%zu %zu %zu %lf", &nv, &nt, &ns, &r_def) < 2) {
-        fclose(fp);
-        return EM_ERR_PARSE;
-    }
 
-    for (size_t i = 0; i < nv; ++i) {
-        double x, y, z;
-        if (!next_data_line(fp, line, sizeof(line)) ||
-            sscanf(line, "%lf %lf %lf", &x, &y, &z) != 3) {
-            fclose(fp);
-            em_geom_free(out);
-            return EM_ERR_PARSE;
-        }
-        if (em_geom_add_vertex(out, vec3_make(EM_R(x), EM_R(y), EM_R(z))) < 0) {
-            fclose(fp);
-            em_geom_free(out);
-            return EM_ERR_ALLOC;
-        }
-    }
+    int version_major = 0;
+    msh_phys_t *phys = NULL;
+    size_t n_phys = 0;
+    msh_curve_ent_t *curves = NULL;
+    size_t n_curves = 0;
+    msh_node_map_t *node_map = NULL;
+    size_t n_node_map = 0;
+    msh_cand_line_t *cand_lines = NULL;
+    size_t n_cand_lines = 0, cap_cand_lines = 0;
+    int rc = EM_OK;
+    char line[2048];
 
-    for (size_t i = 0; i < nt; ++i) {
-        int a, b, c;
-        if (!next_data_line(fp, line, sizeof(line)) ||
-            sscanf(line, "%d %d %d", &a, &b, &c) != 3) {
-            fclose(fp);
-            em_geom_free(out);
-            return EM_ERR_PARSE;
-        }
-        if (em_geom_add_triangle(out, a, b, c) < 0) {
-            fclose(fp);
-            em_geom_free(out);
-            return EM_ERR_GEOM;
-        }
-    }
+    while (msh_read_nonempty(fp, line, sizeof(line))) {
+        char *p = line;
+        while (*p && isspace((unsigned char)*p)) ++p;
 
-    for (size_t i = 0; i < ns; ++i) {
-        int a, b;
-        double r = r_def;
-        if (!next_data_line(fp, line, sizeof(line)) ||
-            sscanf(line, "%d %d %lf", &a, &b, &r) < 2) {
-            fclose(fp);
-            em_geom_free(out);
-            return EM_ERR_PARSE;
-        }
-        if (em_geom_add_wire_seg(out, a, b, EM_R(r)) < 0) {
-            fclose(fp);
-            em_geom_free(out);
-            return EM_ERR_GEOM;
+        if (strncmp(p, "$MeshFormat", 11) == 0) {
+            double ver = 0.0;
+            int file_type = 0, data_size = 0;
+            if (!msh_read_nonempty(fp, line, sizeof(line)) ||
+                sscanf(line, "%lf %d %d", &ver, &file_type, &data_size) < 2) {
+                rc = EM_ERR_PARSE;
+                break;
+            }
+            if (file_type != 0) {
+                fprintf(stderr,
+                        "Error: Binary Gmsh .msh files are not supported; "
+                        "export ASCII .msh (Mesh.Binary = 0).\n");
+                rc = EM_ERR_PARSE;
+                break;
+            }
+            version_major = (int)ver;
+            if (version_major != 2 && version_major != 4) {
+                fprintf(stderr,
+                        "Error: Unsupported Gmsh .msh version %.2f "
+                        "(supported: 2.2 and 4.1 ASCII).\n",
+                        ver);
+                rc = EM_ERR_PARSE;
+                break;
+            }
+            if (msh_skip_section(fp, "$EndMeshFormat") != EM_OK) {
+                rc = EM_ERR_PARSE;
+                break;
+            }
+        } else if (strncmp(p, "$PhysicalNames", 14) == 0) {
+            size_t count = 0;
+            if (!msh_read_nonempty(fp, line, sizeof(line)) ||
+                sscanf(line, "%zu", &count) != 1) {
+                rc = EM_ERR_PARSE;
+                break;
+            }
+            free(phys);
+            phys = (msh_phys_t *)calloc(count > 0 ? count : 1, sizeof(msh_phys_t));
+            if (!phys) {
+                rc = EM_ERR_ALLOC;
+                break;
+            }
+            n_phys = count;
+            for (size_t i = 0; i < count; ++i) {
+                if (!msh_read_nonempty(fp, line, sizeof(line))) {
+                    rc = EM_ERR_PARSE;
+                    break;
+                }
+                int dim = 0, tag = 0;
+                if (sscanf(line, "%d %d", &dim, &tag) != 2) {
+                    rc = EM_ERR_PARSE;
+                    break;
+                }
+                char name_buf[256] = {0};
+                const char *q1 = strchr(line, '"');
+                if (q1) {
+                    const char *q2 = strchr(q1 + 1, '"');
+                    if (q2) {
+                        size_t len = (size_t)(q2 - (q1 + 1));
+                        if (len >= sizeof(name_buf)) len = sizeof(name_buf) - 1;
+                        memcpy(name_buf, q1 + 1, len);
+                        name_buf[len] = '\0';
+                    }
+                }
+                phys[i].dim = dim;
+                phys[i].tag = tag;
+                if (dim == 1) {
+                    parse_phys_wire_meta(name_buf, &phys[i].wire_radius,
+                                         &phys[i].is_explicit_wire);
+                }
+            }
+            if (rc != EM_OK ||
+                msh_skip_section(fp, "$EndPhysicalNames") != EM_OK) {
+                if (rc == EM_OK) rc = EM_ERR_PARSE;
+                break;
+            }
+        } else if (strncmp(p, "$Entities", 9) == 0) {
+            size_t n_pts = 0, n_crv = 0, n_srf = 0, n_vol = 0;
+            if (!msh_read_nonempty(fp, line, sizeof(line)) ||
+                sscanf(line, "%zu %zu %zu %zu", &n_pts, &n_crv, &n_srf,
+                       &n_vol) != 4) {
+                rc = EM_ERR_PARSE;
+                break;
+            }
+            for (size_t i = 0; i < n_pts; ++i) {
+                if (!msh_read_nonempty(fp, line, sizeof(line))) {
+                    rc = EM_ERR_PARSE;
+                    break;
+                }
+            }
+            if (rc != EM_OK) break;
+
+            free(curves);
+            curves = (msh_curve_ent_t *)calloc(n_crv > 0 ? n_crv : 1,
+                                               sizeof(msh_curve_ent_t));
+            if (!curves) {
+                rc = EM_ERR_ALLOC;
+                break;
+            }
+            n_curves = n_crv;
+            for (size_t i = 0; i < n_crv; ++i) {
+                if (!msh_read_nonempty(fp, line, sizeof(line))) {
+                    rc = EM_ERR_PARSE;
+                    break;
+                }
+                int etag = 0, n_ptags = 0, first_ptag = 0;
+                double b0, b1, b2, b3, b4, b5;
+                int matched = sscanf(line, "%d %lf %lf %lf %lf %lf %lf %d %d",
+                                     &etag, &b0, &b1, &b2, &b3, &b4, &b5,
+                                     &n_ptags, &first_ptag);
+                if (matched < 8) {
+                    rc = EM_ERR_PARSE;
+                    break;
+                }
+                curves[i].entity_tag = etag;
+                curves[i].phys_tag = (n_ptags > 0 && matched >= 9) ? first_ptag : 0;
+            }
+            if (rc != EM_OK) break;
+
+            for (size_t i = 0; i < n_srf + n_vol; ++i) {
+                if (!msh_read_nonempty(fp, line, sizeof(line))) {
+                    rc = EM_ERR_PARSE;
+                    break;
+                }
+            }
+            if (rc != EM_OK || msh_skip_section(fp, "$EndEntities") != EM_OK) {
+                if (rc == EM_OK) rc = EM_ERR_PARSE;
+                break;
+            }
+        } else if (strncmp(p, "$Nodes", 6) == 0) {
+            if (version_major == 2) {
+                size_t num_nodes = 0;
+                if (!msh_read_nonempty(fp, line, sizeof(line)) ||
+                    sscanf(line, "%zu", &num_nodes) != 1) {
+                    rc = EM_ERR_PARSE;
+                    break;
+                }
+                free(node_map);
+                node_map = (msh_node_map_t *)malloc(
+                    (num_nodes > 0 ? num_nodes : 1) * sizeof(msh_node_map_t));
+                if (!node_map) {
+                    rc = EM_ERR_ALLOC;
+                    break;
+                }
+                n_node_map = num_nodes;
+                for (size_t i = 0; i < num_nodes; ++i) {
+                    long long ntag = 0;
+                    double x = 0.0, y = 0.0, z = 0.0;
+                    if (!msh_read_nonempty(fp, line, sizeof(line)) ||
+                        sscanf(line, "%lld %lf %lf %lf", &ntag, &x, &y, &z) !=
+                            4) {
+                        rc = EM_ERR_PARSE;
+                        break;
+                    }
+                    int vid = em_geom_add_vertex(
+                        out, vec3_make(EM_R(x), EM_R(y), EM_R(z)));
+                    if (vid < 0) {
+                        rc = EM_ERR_ALLOC;
+                        break;
+                    }
+                    node_map[i].node_tag = ntag;
+                    node_map[i].vert_idx = vid;
+                }
+            } else if (version_major == 4) {
+                size_t n_blocks = 0, num_nodes = 0;
+                long long min_tag = 0, max_tag = 0;
+                if (!msh_read_nonempty(fp, line, sizeof(line)) ||
+                    sscanf(line, "%zu %zu %lld %lld", &n_blocks, &num_nodes,
+                           &min_tag, &max_tag) < 2) {
+                    rc = EM_ERR_PARSE;
+                    break;
+                }
+                free(node_map);
+                node_map = (msh_node_map_t *)malloc(
+                    (num_nodes > 0 ? num_nodes : 1) * sizeof(msh_node_map_t));
+                if (!node_map) {
+                    rc = EM_ERR_ALLOC;
+                    break;
+                }
+                n_node_map = 0;
+                for (size_t b = 0; b < n_blocks && rc == EM_OK; ++b) {
+                    int edim = 0, etag = 0, param = 0;
+                    size_t nb = 0;
+                    if (!msh_read_nonempty(fp, line, sizeof(line)) ||
+                        sscanf(line, "%d %d %d %zu", &edim, &etag, &param,
+                               &nb) != 4) {
+                        rc = EM_ERR_PARSE;
+                        break;
+                    }
+                    if (n_node_map + nb > num_nodes) {
+                        rc = EM_ERR_PARSE;
+                        break;
+                    }
+                    long long *btags = (long long *)malloc(
+                        (nb > 0 ? nb : 1) * sizeof(long long));
+                    if (!btags) {
+                        rc = EM_ERR_ALLOC;
+                        break;
+                    }
+                    for (size_t i = 0; i < nb; ++i) {
+                        if (!msh_read_nonempty(fp, line, sizeof(line)) ||
+                            sscanf(line, "%lld", &btags[i]) != 1) {
+                            rc = EM_ERR_PARSE;
+                            break;
+                        }
+                    }
+                    for (size_t i = 0; i < nb && rc == EM_OK; ++i) {
+                        double x = 0.0, y = 0.0, z = 0.0;
+                        if (!msh_read_nonempty(fp, line, sizeof(line)) ||
+                            sscanf(line, "%lf %lf %lf", &x, &y, &z) != 3) {
+                            rc = EM_ERR_PARSE;
+                            break;
+                        }
+                        int vid = em_geom_add_vertex(
+                            out, vec3_make(EM_R(x), EM_R(y), EM_R(z)));
+                        if (vid < 0) {
+                            rc = EM_ERR_ALLOC;
+                            break;
+                        }
+                        node_map[n_node_map].node_tag = btags[i];
+                        node_map[n_node_map].vert_idx = vid;
+                        ++n_node_map;
+                    }
+                    free(btags);
+                }
+            } else {
+                rc = EM_ERR_PARSE;
+                break;
+            }
+            if (rc != EM_OK || msh_skip_section(fp, "$EndNodes") != EM_OK) {
+                if (rc == EM_OK) rc = EM_ERR_PARSE;
+                break;
+            }
+            qsort(node_map, n_node_map, sizeof(msh_node_map_t), cmp_node_map);
+        } else if (strncmp(p, "$Elements", 9) == 0) {
+            if (!node_map || n_node_map == 0) {
+                rc = EM_ERR_PARSE;
+                break;
+            }
+            if (version_major == 2) {
+                size_t num_elems = 0;
+                if (!msh_read_nonempty(fp, line, sizeof(line)) ||
+                    sscanf(line, "%zu", &num_elems) != 1) {
+                    rc = EM_ERR_PARSE;
+                    break;
+                }
+                for (size_t i = 0; i < num_elems && rc == EM_OK; ++i) {
+                    if (!msh_read_nonempty(fp, line, sizeof(line))) {
+                        rc = EM_ERR_PARSE;
+                        break;
+                    }
+                    char *tok = line;
+                    char *end = NULL;
+                    (void)strtoll(tok, &end, 10); /* elemTag */
+                    if (end == tok) { rc = EM_ERR_PARSE; break; }
+                    tok = end;
+                    long elem_type = strtol(tok, &end, 10);
+                    if (end == tok) { rc = EM_ERR_PARSE; break; }
+                    tok = end;
+                    long ntags = strtol(tok, &end, 10);
+                    if (end == tok || ntags < 0) { rc = EM_ERR_PARSE; break; }
+                    tok = end;
+                    int ptag = 0;
+                    for (long t = 0; t < ntags; ++t) {
+                        long tv = strtol(tok, &end, 10);
+                        if (end == tok) { rc = EM_ERR_PARSE; break; }
+                        if (t == 0) ptag = (int)tv;
+                        tok = end;
+                    }
+                    if (rc != EM_OK) break;
+
+                    if (elem_type == 2) {
+                        long long n0 = strtoll(tok, &end, 10); tok = end;
+                        long long n1 = strtoll(tok, &end, 10); tok = end;
+                        long long n2 = strtoll(tok, &end, 10);
+                        int v0 = lookup_node_tag(node_map, n_node_map, n0);
+                        int v1 = lookup_node_tag(node_map, n_node_map, n1);
+                        int v2 = lookup_node_tag(node_map, n_node_map, n2);
+                        if (v0 < 0 || v1 < 0 || v2 < 0) { rc = EM_ERR_PARSE; break; }
+                        if (em_geom_add_triangle(out, v0, v1, v2) < 0) {
+                            rc = EM_ERR_GEOM;
+                            break;
+                        }
+                    } else if (elem_type == 3) {
+                        long long n0 = strtoll(tok, &end, 10); tok = end;
+                        long long n1 = strtoll(tok, &end, 10); tok = end;
+                        long long n2 = strtoll(tok, &end, 10); tok = end;
+                        long long n3 = strtoll(tok, &end, 10);
+                        int v0 = lookup_node_tag(node_map, n_node_map, n0);
+                        int v1 = lookup_node_tag(node_map, n_node_map, n1);
+                        int v2 = lookup_node_tag(node_map, n_node_map, n2);
+                        int v3 = lookup_node_tag(node_map, n_node_map, n3);
+                        if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) {
+                            rc = EM_ERR_PARSE;
+                            break;
+                        }
+                        if (em_geom_add_triangle(out, v0, v1, v2) < 0 ||
+                            em_geom_add_triangle(out, v0, v2, v3) < 0) {
+                            rc = EM_ERR_GEOM;
+                            break;
+                        }
+                    } else if (elem_type == 1) {
+                        long long n0 = strtoll(tok, &end, 10); tok = end;
+                        long long n1 = strtoll(tok, &end, 10);
+                        int v0 = lookup_node_tag(node_map, n_node_map, n0);
+                        int v1 = lookup_node_tag(node_map, n_node_map, n1);
+                        if (v0 < 0 || v1 < 0) { rc = EM_ERR_PARSE; break; }
+                        if (n_cand_lines == cap_cand_lines) {
+                            size_t nc = (cap_cand_lines == 0) ? 32 : cap_cand_lines * 2;
+                            msh_cand_line_t *nl = (msh_cand_line_t *)realloc(
+                                cand_lines, nc * sizeof(msh_cand_line_t));
+                            if (!nl) { rc = EM_ERR_ALLOC; break; }
+                            cand_lines = nl;
+                            cap_cand_lines = nc;
+                        }
+                        cand_lines[n_cand_lines].v0 = v0;
+                        cand_lines[n_cand_lines].v1 = v1;
+                        cand_lines[n_cand_lines].phys_tag = ptag;
+                        ++n_cand_lines;
+                    }
+                }
+            } else if (version_major == 4) {
+                size_t n_blocks = 0, num_elems = 0;
+                long long min_e = 0, max_e = 0;
+                if (!msh_read_nonempty(fp, line, sizeof(line)) ||
+                    sscanf(line, "%zu %zu %lld %lld", &n_blocks, &num_elems,
+                           &min_e, &max_e) < 2) {
+                    rc = EM_ERR_PARSE;
+                    break;
+                }
+                for (size_t b = 0; b < n_blocks && rc == EM_OK; ++b) {
+                    int edim = 0, etag = 0, etype = 0;
+                    size_t nb = 0;
+                    if (!msh_read_nonempty(fp, line, sizeof(line)) ||
+                        sscanf(line, "%d %d %d %zu", &edim, &etag, &etype,
+                               &nb) != 4) {
+                        rc = EM_ERR_PARSE;
+                        break;
+                    }
+                    int block_ptag = 0;
+                    if (edim == 1) {
+                        for (size_t c = 0; c < n_curves; ++c) {
+                            if (curves[c].entity_tag == etag) {
+                                block_ptag = curves[c].phys_tag;
+                                break;
+                            }
+                        }
+                    }
+                    for (size_t i = 0; i < nb && rc == EM_OK; ++i) {
+                        if (!msh_read_nonempty(fp, line, sizeof(line))) {
+                            rc = EM_ERR_PARSE;
+                            break;
+                        }
+                        if (etype == 2) {
+                            long long dummy = 0, n0 = 0, n1 = 0, n2 = 0;
+                            if (sscanf(line, "%lld %lld %lld %lld", &dummy, &n0,
+                                       &n1, &n2) != 4) {
+                                rc = EM_ERR_PARSE;
+                                break;
+                            }
+                            int v0 = lookup_node_tag(node_map, n_node_map, n0);
+                            int v1 = lookup_node_tag(node_map, n_node_map, n1);
+                            int v2 = lookup_node_tag(node_map, n_node_map, n2);
+                            if (v0 < 0 || v1 < 0 || v2 < 0) {
+                                rc = EM_ERR_PARSE;
+                                break;
+                            }
+                            if (em_geom_add_triangle(out, v0, v1, v2) < 0) {
+                                rc = EM_ERR_GEOM;
+                                break;
+                            }
+                        } else if (etype == 3) {
+                            long long dummy = 0, n0 = 0, n1 = 0, n2 = 0, n3 = 0;
+                            if (sscanf(line, "%lld %lld %lld %lld %lld", &dummy,
+                                       &n0, &n1, &n2, &n3) != 5) {
+                                rc = EM_ERR_PARSE;
+                                break;
+                            }
+                            int v0 = lookup_node_tag(node_map, n_node_map, n0);
+                            int v1 = lookup_node_tag(node_map, n_node_map, n1);
+                            int v2 = lookup_node_tag(node_map, n_node_map, n2);
+                            int v3 = lookup_node_tag(node_map, n_node_map, n3);
+                            if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) {
+                                rc = EM_ERR_PARSE;
+                                break;
+                            }
+                            if (em_geom_add_triangle(out, v0, v1, v2) < 0 ||
+                                em_geom_add_triangle(out, v0, v2, v3) < 0) {
+                                rc = EM_ERR_GEOM;
+                                break;
+                            }
+                        } else if (etype == 1) {
+                            long long dummy = 0, n0 = 0, n1 = 0;
+                            if (sscanf(line, "%lld %lld %lld", &dummy, &n0,
+                                       &n1) != 3) {
+                                rc = EM_ERR_PARSE;
+                                break;
+                            }
+                            int v0 = lookup_node_tag(node_map, n_node_map, n0);
+                            int v1 = lookup_node_tag(node_map, n_node_map, n1);
+                            if (v0 < 0 || v1 < 0) {
+                                rc = EM_ERR_PARSE;
+                                break;
+                            }
+                            if (n_cand_lines == cap_cand_lines) {
+                                size_t nc = (cap_cand_lines == 0)
+                                                ? 32
+                                                : cap_cand_lines * 2;
+                                msh_cand_line_t *nl =
+                                    (msh_cand_line_t *)realloc(
+                                        cand_lines,
+                                        nc * sizeof(msh_cand_line_t));
+                                if (!nl) { rc = EM_ERR_ALLOC; break; }
+                                cand_lines = nl;
+                                cap_cand_lines = nc;
+                            }
+                            cand_lines[n_cand_lines].v0 = v0;
+                            cand_lines[n_cand_lines].v1 = v1;
+                            cand_lines[n_cand_lines].phys_tag = block_ptag;
+                            ++n_cand_lines;
+                        }
+                    }
+                }
+            }
+            if (rc != EM_OK || msh_skip_section(fp, "$EndElements") != EM_OK) {
+                if (rc == EM_OK) rc = EM_ERR_PARSE;
+                break;
+            }
+        } else if (p[0] == '$') {
+            /* Skip any auxiliary/post-processing section ($NodeData, $ElementData, etc.) */
+            char end_tag[128];
+            char sec_name[112];
+            if (sscanf(p + 1, "%111s", sec_name) == 1) {
+                snprintf(end_tag, sizeof(end_tag), "$End%s", sec_name);
+                if (msh_skip_section(fp, end_tag) != EM_OK) {
+                    rc = EM_ERR_PARSE;
+                    break;
+                }
+            }
         }
     }
 
     fclose(fp);
-    int rc = em_geom_finalize(out, weld_tol);
+
+    if (rc == EM_OK && version_major == 0) {
+        fprintf(stderr,
+                "Error: '%s' is not a valid Gmsh .msh file "
+                "(missing $MeshFormat section).\n",
+                path);
+        rc = EM_ERR_PARSE;
+    }
+
+    /* Filter candidate 1D line elements: skip surface boundary curves that coincide
+     * with triangle edges unless tagged by an explicit wire Physical Group. */
+    if (rc == EM_OK && n_cand_lines > 0) {
+        msh_edge_t *tri_edges = NULL;
+        size_t n_tri_edges = out->num_tris * 3;
+        if (n_tri_edges > 0) {
+            tri_edges = (msh_edge_t *)malloc(n_tri_edges * sizeof(msh_edge_t));
+            if (!tri_edges) {
+                rc = EM_ERR_ALLOC;
+            } else {
+                for (size_t t = 0; t < out->num_tris; ++t) {
+                    for (int k = 0; k < 3; ++k) {
+                        int a = out->tris[t][k];
+                        int b = out->tris[t][(k + 1) % 3];
+                        tri_edges[3 * t + (size_t)k].a = (a < b) ? a : b;
+                        tri_edges[3 * t + (size_t)k].b = (a < b) ? b : a;
+                    }
+                }
+                qsort(tri_edges, n_tri_edges, sizeof(msh_edge_t), cmp_msh_edge);
+            }
+        }
+
+        for (size_t i = 0; i < n_cand_lines && rc == EM_OK; ++i) {
+            int ptag = cand_lines[i].phys_tag;
+            double seg_r = r_def;
+            int explicit_wire = 0;
+            for (size_t k = 0; k < n_phys; ++k) {
+                if (phys[k].dim == 1 && phys[k].tag == ptag) {
+                    if (phys[k].wire_radius > 0.0) seg_r = phys[k].wire_radius;
+                    explicit_wire = phys[k].is_explicit_wire;
+                    break;
+                }
+            }
+            if (!explicit_wire && n_tri_edges > 0 &&
+                edge_in_tris(tri_edges, n_tri_edges, cand_lines[i].v0,
+                             cand_lines[i].v1)) {
+                continue;
+            }
+            if (em_geom_add_wire_seg(out, cand_lines[i].v0, cand_lines[i].v1,
+                                     EM_R(seg_r)) < 0) {
+                rc = EM_ERR_GEOM;
+                break;
+            }
+        }
+        free(tri_edges);
+    }
+
+    free(phys);
+    free(curves);
+    free(node_map);
+    free(cand_lines);
+
+    if (rc == EM_OK) {
+        rc = em_geom_finalize(out, weld_tol);
+    }
     if (rc != EM_OK) em_geom_free(out);
     return rc;
 }
 
-int em_geom_load(const char *path, em_real_t default_wire_radius,
-                 em_real_t weld_tol, em_geom_t *out) {
-    if (!path || !out) return EM_ERR_INVALID_ARG;
-    const char *dot = strrchr(path, '.');
-    if (dot && strcasecmp(dot, ".obj") == 0) {
-        return em_geom_load_obj(path, default_wire_radius, weld_tol, out);
-    }
-    return em_geom_load_geo(path, default_wire_radius, weld_tol, out);
-}
-
-int em_geom_save_obj(const em_geom_t *g, const char *path) {
+int em_geom_save_msh(const em_geom_t *g, const char *path) {
     if (!g || !path) return EM_ERR_INVALID_ARG;
     FILE *fp = fopen(path, "w");
     if (!fp) return EM_ERR_IO;
 
-    fprintf(fp, "# em-mod geometry (triangles + wires)\n");
-    for (size_t i = 0; i < g->num_verts; ++i) {
-        fprintf(fp, "v " EM_REAL_FMT " " EM_REAL_FMT " " EM_REAL_FMT "\n",
-                (double)g->verts[i].x, (double)g->verts[i].y,
-                (double)g->verts[i].z);
-    }
-    for (size_t t = 0; t < g->num_tris; ++t) {
-        fprintf(fp, "f %d %d %d\n", g->tris[t][0] + 1, g->tris[t][1] + 1,
-                g->tris[t][2] + 1);
-    }
-    em_real_t last_r = EM_R(-1.0);
+    fprintf(fp, "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n");
+
+    /* Collect distinct wire radii into 1D physical groups + 1 surface group if tris > 0 */
+    double wire_radii[64];
+    int n_wire_groups = 0;
     for (size_t s = 0; s < g->num_segs; ++s) {
-        if (g->segs[s].radius != last_r) {
-            fprintf(fp, "# wire_radius " EM_REAL_FMT "\n",
-                    (double)g->segs[s].radius);
-            last_r = g->segs[s].radius;
+        double r = (double)g->segs[s].radius;
+        int found = 0;
+        for (int k = 0; k < n_wire_groups; ++k) {
+            if (fabs(wire_radii[k] - r) <= 1e-12 * (r + 1.0)) {
+                found = 1;
+                break;
+            }
         }
-        fprintf(fp, "l %d %d\n", g->segs[s].v[0] + 1, g->segs[s].v[1] + 1);
+        if (!found && n_wire_groups < 64) {
+            wire_radii[n_wire_groups++] = r;
+        }
     }
+
+    int has_surf = (g->num_tris > 0) ? 1 : 0;
+    int surf_ptag = n_wire_groups + 1;
+    fprintf(fp, "$PhysicalNames\n%d\n", n_wire_groups + has_surf);
+    for (int k = 0; k < n_wire_groups; ++k) {
+        fprintf(fp, "1 %d \"wire_r=%.15g\"\n", k + 1, wire_radii[k]);
+    }
+    if (has_surf) {
+        fprintf(fp, "2 %d \"PEC_surface\"\n", surf_ptag);
+    }
+    fprintf(fp, "$EndPhysicalNames\n");
+
+    fprintf(fp, "$Nodes\n%zu\n", g->num_verts);
+    for (size_t i = 0; i < g->num_verts; ++i) {
+        fprintf(fp, "%zu %.15g %.15g %.15g\n", i + 1, (double)g->verts[i].x,
+                (double)g->verts[i].y, (double)g->verts[i].z);
+    }
+    fprintf(fp, "$EndNodes\n");
+
+    fprintf(fp, "$Elements\n%zu\n", g->num_tris + g->num_segs);
+    size_t eid = 1;
+    for (size_t t = 0; t < g->num_tris; ++t) {
+        fprintf(fp, "%zu 2 2 %d 1 %d %d %d\n", eid++, surf_ptag,
+                g->tris[t][0] + 1, g->tris[t][1] + 1, g->tris[t][2] + 1);
+    }
+    for (size_t s = 0; s < g->num_segs; ++s) {
+        double r = (double)g->segs[s].radius;
+        int ptag = 1;
+        for (int k = 0; k < n_wire_groups; ++k) {
+            if (fabs(wire_radii[k] - r) <= 1e-12 * (r + 1.0)) {
+                ptag = k + 1;
+                break;
+            }
+        }
+        fprintf(fp, "%zu 1 2 %d %d %d %d\n", eid++, ptag, ptag,
+                g->segs[s].v[0] + 1, g->segs[s].v[1] + 1);
+    }
+    fprintf(fp, "$EndElements\n");
+
     fclose(fp);
     return EM_OK;
+}
+
+int em_geom_load(const char *path, em_real_t default_wire_radius,
+                 em_real_t weld_tol, em_geom_t *out) {
+    return em_geom_load_msh(path, default_wire_radius, weld_tol, out);
 }
 
 int em_geom_make_plate(em_real_t width_x, em_real_t width_y, int nx, int ny,

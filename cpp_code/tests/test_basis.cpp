@@ -7,6 +7,8 @@
 #include "mod_em/spatial_basis.hpp"
 
 #include <cmath>
+#include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -128,12 +130,85 @@ void test_matrix_symmetry_spd_and_port_guard() {
     std::cout << "  [OK] combined RWG+Wire+Junction Z is SPD & voltage port guard enforced\n";
 }
 
+void test_gmsh_msh_v2_and_v4() {
+    // 1. Gmsh v2.2 round-trip on monopole-on-plate preserving topology & wire radius metadata
+    const ConductorMesh orig = ConductorMesh::make_monopole_on_plate(1.0, 4, 0.5, 6, 0.0025);
+    const std::string p_v2 = "/tmp/cpp_test_mono_v2.msh";
+    orig.save_to_msh(p_v2);
+    const ConductorMesh rel = ConductorMesh::load_from_file(p_v2, 0.0005);
+    std::remove(p_v2.c_str());
+
+    const BasisSpace bs_orig(orig);
+    const BasisSpace bs_rel(rel);
+    check(bs_rel.num_rwg() == bs_orig.num_rwg(), "Gmsh v2.2 RWG count mismatch");
+    check(bs_rel.num_wire() == bs_orig.num_wire(), "Gmsh v2.2 Wire count mismatch");
+    check(bs_rel.num_junction() == bs_orig.num_junction(), "Gmsh v2.2 Junction count mismatch");
+    check(std::abs(rel.wires().at(0).radius() - 0.0025) < 1e-7,
+          "Gmsh v2.2 wire radius from $PhysicalNames mismatch");
+
+    // 2. Gmsh v4.1 ASCII with non-contiguous node tags, untagged boundary curve (filtered out),
+    //    and tagged 2-segment monopole wire with radius=0.003.
+    const std::string p_v4 = "/tmp/cpp_test_mono_v41.msh";
+    {
+        std::ofstream ofs(p_v4);
+        ofs << "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n"
+            << "$PhysicalNames\n2\n"
+            << "1 10 \"monopole_r=0.003\"\n"
+            << "2 20 \"PEC_plate\"\n"
+            << "$EndPhysicalNames\n"
+            << "$Entities\n0 2 1 0\n"
+            << "1 0 0 0 1 0 0 0 0\n"
+            << "2 0 0 0 0 0 0.5 1 10 0\n"
+            << "1 0 0 0 1 1 0 1 20 0\n"
+            << "$EndEntities\n"
+            << "$Nodes\n2 6 10 60\n"
+            << "2 1 0 4\n10\n20\n30\n40\n"
+            << "0 0 0\n1 0 0\n1 1 0\n0 1 0\n"
+            << "1 2 0 2\n50\n60\n"
+            << "0 0 0.25\n0 0 0.5\n"
+            << "$EndNodes\n"
+            << "$Elements\n3 5 1 5\n"
+            << "1 1 1 1\n1 10 20\n"
+            << "1 2 1 2\n2 10 50\n3 50 60\n"
+            << "2 1 2 2\n4 10 20 30\n5 10 30 40\n"
+            << "$EndElements\n";
+    }
+    const ConductorMesh m4 = ConductorMesh::load_from_file(p_v4, 0.001);
+    std::remove(p_v4.c_str());
+
+    check(m4.num_triangles() == 2, "Gmsh v4.1 expected 2 triangles");
+    check(m4.num_wires() == 2, "Gmsh v4.1 expected 2 wires (boundary curve must be filtered out)");
+    check(std::abs(m4.wires().at(0).radius() - 0.003) < 1e-7,
+          "Gmsh v4.1 wire radius tag mismatch");
+    const BasisSpace bs4(m4);
+    check(bs4.num_rwg() == 1 && bs4.num_wire() == 1 && bs4.num_junction() == 1,
+          "Gmsh v4.1 basis counts mismatch");
+
+    // 3. Reject non-Gmsh input (e.g., Wavefront .obj)
+    const std::string p_bad = "/tmp/cpp_test_not_msh.obj";
+    {
+        std::ofstream ofs(p_bad);
+        ofs << "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    }
+    bool rejected_non_msh = false;
+    try {
+        (void)ConductorMesh::load_from_file(p_bad, 0.001);
+    } catch (const std::runtime_error&) {
+        rejected_non_msh = true;
+    }
+    std::remove(p_bad.c_str());
+    check(rejected_non_msh, "ConductorMesh::load_from_file must reject non-Gmsh input");
+
+    std::cout << "  [OK] Gmsh .msh v2.2 round-trip, v4.1 ASCII, boundary filter, and non-Gmsh rejection\n";
+}
+
 }  // namespace
 
 int main() {
     std::cout << "Running cpp_code basis tests (Real=" << sizeof(Real) * 8 << "-bit)...\n";
     test_basis_kcl_and_topology();
     test_matrix_symmetry_spd_and_port_guard();
+    test_gmsh_msh_v2_and_v4();
     std::cout << "All cpp_code basis tests PASSED.\n";
     return 0;
 }

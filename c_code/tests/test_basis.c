@@ -141,31 +141,91 @@ static void test_wire_and_junction_basis(void) {
     assert(port == (int)(bs.num_rwg + bs.num_wire));
     assert(em_basis_type(&bs, (size_t)port) == EM_BASIS_JUNCTION);
 
-    /* Verify .obj save & reload round-trip preserves RWG + wire + junction topology */
-    const char *tmp_obj = "/tmp/em_mod_test_mono.obj";
-    assert(em_geom_save_obj(&mono, tmp_obj) == EM_OK);
-    em_geom_t reloaded;
-    em_basis_set_t bs2;
-    assert(em_geom_load(tmp_obj, EM_R(1e-3), WELD_TOL, &reloaded) == EM_OK);
-    assert(em_basis_build(&reloaded, &bs2) == EM_OK);
-    assert(bs2.num_rwg == bs.num_rwg);
-    assert(bs2.num_wire == bs.num_wire);
-    assert(bs2.num_junc == bs.num_junc);
-    remove(tmp_obj);
+    /* Verify .msh v2.2 save & reload round-trip preserves topology & wire radius */
+    const char *tmp_msh2 = "/tmp/em_mod_test_mono_v2.msh";
+    assert(em_geom_save_msh(&mono, tmp_msh2) == EM_OK);
+    em_geom_t rel_msh2;
+    em_basis_set_t bs_msh2;
+    assert(em_geom_load(tmp_msh2, EM_R(5e-4), WELD_TOL, &rel_msh2) == EM_OK);
+    assert(em_basis_build(&rel_msh2, &bs_msh2) == EM_OK);
+    assert(bs_msh2.num_rwg == bs.num_rwg);
+    assert(bs_msh2.num_wire == bs.num_wire);
+    assert(bs_msh2.num_junc == bs.num_junc);
+    assert(fabs((double)rel_msh2.segs[0].radius - (double)mono.segs[0].radius) < 1e-7);
+    remove(tmp_msh2);
+    em_basis_free(&bs_msh2);
+    em_geom_free(&rel_msh2);
 
     em_line_quad_free(&gl);
-    em_basis_free(&bs2);
-    em_geom_free(&reloaded);
     em_basis_free(&bs);
     em_geom_free(&mono);
 
-    printf("  [PASS] Thin-wire & wire-to-surface junction KCL neutrality & .obj round-trip\n");
+    printf("  [PASS] Thin-wire & wire-to-surface junction KCL neutrality & Gmsh .msh v2.2 round-trip\n");
+}
+
+static void test_gmsh_msh_v4_and_boundary_filter(void) {
+    /* Gmsh 4.1 ASCII with non-contiguous node tags, an untagged surface boundary curve
+     * (must be ignored), and a tagged 2-segment monopole wire with radius=0.003. */
+    const char *tmp_msh4 = "/tmp/em_mod_test_v41.msh";
+    FILE *fp = fopen(tmp_msh4, "w");
+    assert(fp != NULL);
+    fprintf(fp,
+            "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n"
+            "$PhysicalNames\n2\n"
+            "1 10 \"monopole_r=0.003\"\n"
+            "2 20 \"PEC_plate\"\n"
+            "$EndPhysicalNames\n"
+            "$Entities\n0 2 1 0\n"
+            "1 0 0 0 1 0 0 0 0\n"
+            "2 0 0 0 0 0 0.5 1 10 0\n"
+            "1 0 0 0 1 1 0 1 20 0\n"
+            "$EndEntities\n"
+            "$Nodes\n2 6 10 60\n"
+            "2 1 0 4\n10\n20\n30\n40\n"
+            "0.0 0.0 0.0\n1.0 0.0 0.0\n1.0 1.0 0.0\n0.0 1.0 0.0\n"
+            "1 2 0 2\n50\n60\n"
+            "0.0 0.0 0.25\n0.0 0.0 0.5\n"
+            "$EndNodes\n"
+            "$Elements\n3 5 1 5\n"
+            "1 1 1 1\n1 10 20\n"
+            "1 2 1 2\n2 10 50\n3 50 60\n"
+            "2 1 2 2\n4 10 20 30\n5 10 30 40\n"
+            "$EndElements\n");
+    fclose(fp);
+
+    em_geom_t g;
+    em_basis_set_t bs;
+    assert(em_geom_load(tmp_msh4, EM_R(1e-3), WELD_TOL, &g) == EM_OK);
+    assert(g.num_tris == 2);
+    assert(g.num_segs == 2); /* boundary curve 10-20 filtered out! */
+    assert(fabs((double)g.segs[0].radius - 0.003) < 1e-6);
+    assert(em_basis_build(&g, &bs) == EM_OK);
+    assert(bs.num_rwg == 1);
+    assert(bs.num_wire == 1);
+    assert(bs.num_junc == 1);
+
+    remove(tmp_msh4);
+    em_basis_free(&bs);
+    em_geom_free(&g);
+
+    /* Verify non-Gmsh input (e.g., Wavefront .obj) is rejected cleanly */
+    const char *tmp_non_msh = "/tmp/em_mod_test_not_msh.obj";
+    fp = fopen(tmp_non_msh, "w");
+    assert(fp != NULL);
+    fprintf(fp, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+    fclose(fp);
+    em_geom_t bad;
+    assert(em_geom_load(tmp_non_msh, EM_R(1e-3), WELD_TOL, &bad) == EM_ERR_PARSE);
+    remove(tmp_non_msh);
+
+    printf("  [PASS] Gmsh MSH 4.1 ASCII parser, wire radius tag, boundary filter, and non-Gmsh rejection\n");
 }
 
 int main(void) {
     printf("Running test_basis (precision=%s)...\n", EM_REAL_NAME);
     test_sphere_and_plate_rwg();
     test_wire_and_junction_basis();
+    test_gmsh_msh_v4_and_boundary_filter();
     printf("All test_basis checks passed!\n");
     return 0;
 }

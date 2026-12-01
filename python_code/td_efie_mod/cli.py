@@ -16,39 +16,28 @@ from td_efie_mod.solver import TdEfieModSolver
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m td_efie_mod",
-        description="PEC TD-EFIE Improved Marching-on-in-Degree solver (Python OOP; outputs basis weights only).",
+        description=(
+            "PEC TD-EFIE Improved Marching-on-in-Degree solver (Python OOP; outputs basis weights only). "
+            "All mesh (Gmsh .msh), excitation, solver, and output parameters must be specified in the config file."
+        ),
     )
-    parser.add_argument("-c", "--config", required=True, help="Path to job .cfg file")
-    parser.add_argument("--mesh", help="Override input PEC mesh (.obj/.geo)")
-    parser.add_argument("--solver", help="Override linear solver backend (auto|python|cpu|numpy|scipy|cuda)")
-    parser.add_argument("--max-degree", type=int, help="Override maximum Laguerre degree I")
-    parser.add_argument("--scale-s", type=float, help="Override Laguerre scaling s (<=0 for Appendix C s_opt)")
-    parser.add_argument("--out-laguerre-csv", help="Output Laguerre basis weights CSV")
-    parser.add_argument("--out-laguerre-bin", help="Output Laguerre basis weights binary")
-    parser.add_argument("--out-time-csv", help="Output reconstructed time-domain current weights CSV")
-    parser.add_argument("-v", "--verbose", action="store_true", help="Print solver summary")
+    parser.add_argument("config_file", nargs="?", help="Path to job .cfg file")
+    parser.add_argument("-c", "--config", dest="config_opt", metavar="CONFIG", help="Path to job .cfg file")
     return parser
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.config_file and args.config_opt:
+        parser.error("Specify the config file either positionally or with --config, not both.")
+    config_path = args.config_opt or args.config_file
+    if not config_path:
+        parser.print_help(sys.stderr)
+        return 1
+
     try:
-        cfg = JobConfig.load(args.config)
-        if args.mesh:
-            cfg.mesh_path = args.mesh
-        if args.solver:
-            cfg.solver_options.linear_backend = args.solver
-        if args.max_degree is not None:
-            cfg.solver_options.max_degree = args.max_degree
-        if args.scale_s is not None:
-            cfg.solver_options.scale_s = args.scale_s
-        if args.out_laguerre_csv:
-            cfg.out_laguerre_csv = args.out_laguerre_csv
-        if args.out_laguerre_bin:
-            cfg.out_laguerre_bin = args.out_laguerre_bin
-        if args.out_time_csv:
-            cfg.out_time_csv = args.out_time_csv
-        cfg.solver_options.verbose = args.verbose
+        cfg = JobConfig.load(config_path)
 
         t0 = time.perf_counter()
         mesh = ConductorMesh.load(cfg.mesh_path, default_wire_radius=cfg.wire_radius)

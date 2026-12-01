@@ -40,6 +40,7 @@ struct JobConfig {
 
     // Solver
     ModSolverOptions solver_opts;
+    int threads = 0;  // <= 0 uses OpenMP runtime default
 
     // Outputs (basis function weights ONLY)
     std::string out_laguerre_csv;

@@ -95,9 +95,12 @@ class ConductorMesh {
     // Merge coincident vertices within tolerance (useful for imported meshes and wire junctions).
     void weld_vertices(double tolerance = 1e-9);
 
-    // Load pre-existing mesh from Wavefront .obj (v / f / l + optional `# wire_radius r`)
-    // or simple .geo/.tri formats.
+    // Load pre-existing PEC mesh in Gmsh .msh format (v2.2 or v4.1 ASCII only).
     static ConductorMesh load_from_file(const std::string& path, double default_wire_radius = 1e-3);
+    static ConductorMesh load_from_msh(const std::string& path, double default_wire_radius = 1e-3);
+
+    // Export mesh to Gmsh .msh v2.2 ASCII format (preserving triangles, thin wires, and radii).
+    void save_to_msh(const std::string& path) const;
 
     // Procedural benchmark geometry constructors (used in validation tests).
     static ConductorMesh make_rectangular_plate(double width_x, double length_y,

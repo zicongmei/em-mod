@@ -33,6 +33,15 @@ def _parse_vec3(raw: str) -> Vec3:
     return Vec3(float(parts[0]), float(parts[1]), float(parts[2]))
 
 
+def _parse_bool(raw: str) -> bool:
+    low = raw.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Expected boolean value, got {raw!r}")
+
+
 @dataclass
 class JobConfig:
     mesh_path: str = ""
@@ -76,6 +85,9 @@ class JobConfig:
         q_far = cfg.solver_options.quadrature.tri_far_points
         q_near = cfg.solver_options.quadrature.tri_near_points
         q_self = cfg.solver_options.quadrature.tri_self_points
+        q_wire_far = cfg.solver_options.quadrature.wire_far_order
+        q_wire_near = cfg.solver_options.quadrature.wire_near_order
+        q_junc = cfg.solver_options.quadrature.junction_radial_order
 
         for raw in p.read_text(encoding="utf-8").splitlines():
             line = raw.split("#", 1)[0].strip()
@@ -97,7 +109,7 @@ class JobConfig:
             elif key == "port_pos":
                 cfg.port_by_index = False
                 cfg.port_pos = _parse_vec3(val)
-            elif key == "port_index":
+            elif key in ("port_index", "port_basis"):
                 cfg.port_by_index = True
                 cfg.port_index = int(val)
             elif key == "port_weight":
@@ -116,20 +128,28 @@ class JobConfig:
                 cfg.center_freq = float(val)
             elif key == "duration":
                 cfg.duration = float(val)
-            elif key == "pulse_file":
+            elif key in ("pulse_file", "wave_file"):
                 cfg.pulse_file = val
-            elif key == "max_degree":
+            elif key in ("max_degree", "degree"):
                 cfg.solver_options.max_degree = int(val)
             elif key == "scale_s":
                 cfg.solver_options.scale_s = float(val)
             elif key == "solver":
                 cfg.solver_options.linear_backend = val
+            elif key == "verbose":
+                cfg.solver_options.verbose = _parse_bool(val)
             elif key == "quad_tri_far":
                 q_far = int(val)
             elif key == "quad_tri_near":
                 q_near = int(val)
             elif key == "quad_tri_self":
                 q_self = int(val)
+            elif key == "quad_wire_far":
+                q_wire_far = int(val)
+            elif key == "quad_wire_near":
+                q_wire_near = int(val)
+            elif key == "quad_junc_duffy":
+                q_junc = int(val)
             elif key == "out_laguerre_csv":
                 cfg.out_laguerre_csv = val
             elif key == "out_laguerre_bin":
@@ -144,7 +164,13 @@ class JobConfig:
                 cfg.out_n_times = int(val)
 
         cfg.solver_options.quadrature = QuadratureOptions(
-            tri_far_points=q_far, tri_near_points=q_near, tri_self_points=q_self
+            tri_far_points=q_far,
+            tri_near_points=q_near,
+            tri_self_points=q_self,
+            wire_far_order=q_wire_far,
+            wire_near_order=q_wire_near,
+            junction_radial_order=q_junc,
+            junction_angle_order=q_junc,
         )
         if not cfg.mesh_path:
             raise ValueError("Config file must specify 'mesh = <path>'")
