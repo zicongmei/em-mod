@@ -62,11 +62,11 @@ make sanitize
 
 ## CLI Usage
 
-All simulation parameters (`mesh`, `wire_radius`, `source`, `waveform`, `max_degree`, `scale_s`, `solver`, `threads`, `verbose`, and output paths/time grid) are configured in a `.cfg` file (see `examples/planewave_template.cfg` and `examples/wire_port_template.cfg`):
+All simulation parameters (`mesh`, `wire_radius`, `source`, `waveform`, `max_degree`, `scale_s`, `solver`, `threads`, `verbose`, and output paths/time grid) are configured in a `.cfg` file (see `examples/plate/planewave.cfg`, `examples/monopole_plate/wire_port.cfg`, and `examples/boeing_737/planewave.cfg`). Run from the repository root:
 
 ```bash
-./build/em_mod ../examples/planewave_template.cfg
-./build/em_mod --config ../examples/wire_port_template.cfg
+./c_code/build/em_mod examples/plate/planewave.cfg
+./c_code/build/em_mod --config examples/monopole_plate/wire_port.cfg
 ```
 
 Downstream scattering pattern / visualization tools reconstruct basis current weights directly from the output Laguerre weights $u_{n,i}$:

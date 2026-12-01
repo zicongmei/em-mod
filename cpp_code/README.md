@@ -53,6 +53,6 @@ make sanitize                # AddressSanitizer + UndefinedBehaviorSanitizer che
 All mesh (`Gmsh .msh`), excitation, solver (`max_degree`, `scale_s`, `solver`, `threads`, `verbose`), and output parameters are configured inside a `.cfg` file. Run from the repository root using shared `examples/`:
 
 ```bash
-./cpp_code/build/em_mod_cpp examples/planewave_template.cfg
-./cpp_code/build/em_mod_cpp --config examples/wire_port_template.cfg
+./cpp_code/build/em_mod_cpp examples/plate/planewave.cfg
+./cpp_code/build/em_mod_cpp --config examples/monopole_plate/wire_port.cfg
 ```

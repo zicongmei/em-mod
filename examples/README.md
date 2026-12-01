@@ -1,38 +1,15 @@
 # `examples/` — Shared Gmsh `.msh` Geometries, Job Configs & Reference Outputs
 
-All solvers (`c_code/`, `cpp_code/`, `python_code/`) and post-processing utilities (`utils/`) share these Gmsh `.msh` meshes and `.cfg` job files.
+Each example lives in its own subdirectory and is shared across all three solvers (`c_code/`, `cpp_code/`, `python_code/`) and post-processing utilities (`utils/`). Run all commands from the repository root.
 
----
-
-## Meshes & Configs
-
-| Mesh File | Geometry | Elements & Unknowns | Ready-to-Run Config | Reference Weight CSVs |
+| Example Subdirectory | Geometry | Elements & Unknowns | Job Config | Reference Outputs |
 | --- | --- | --- | --- | --- |
-| `plate.msh` (`plate.geo`) | 0.6 m × 0.6 m PEC square plate | 25 verts, 32 tris (`N = 40` RWG) | `planewave_template.cfg` | `plate_weights_laguerre.csv`, `plate_weights_time.csv` |
-| `monopole_plate.msh` (`monopole_plate.geo`) | 0.5 m thin-wire monopole ($a = 2\text{ mm}$) on 1.0 m × 1.0 m PEC plate | 33 verts, 32 tris, 8 wires (`N = 48`: 40 RWG, 7 WIRE, 1 JUNCTION) | `wire_port_template.cfg` | `monopole_weights_laguerre.csv`, `monopole_weights_time.csv` |
-| `boeing_737.msh` | Full-scale Boeing 737 PEC airframe (37.87 m L × 35.74 m span × 11.88 m H) | 1,419 verts, 2,670 tris (`N = 3,946` RWG) | `boeing_737_planewave.cfg` | *(run on GPU / high-core machine)* |
+| [`examples/plate/`](plate/README.md) | 0.6 m × 0.6 m PEC square plate | 25 verts, 32 tris (`N = 40` RWG) | `examples/plate/planewave.cfg` | `plate_weights_laguerre.csv`, `plate_weights_time.csv` |
+| [`examples/monopole_plate/`](monopole_plate/README.md) | 0.5 m monopole ($a = 2\text{ mm}$) on 1.0 m × 1.0 m PEC plate | 33 verts, 32 tris, 8 wires (`N = 48`: 40 RWG, 7 WIRE, 1 JUNCTION) | `examples/monopole_plate/wire_port.cfg` | `monopole_weights_laguerre.csv`, `monopole_weights_time.csv` |
+| [`examples/boeing_737/`](boeing_737/README.md) | Full-scale Boeing 737 PEC airframe (37.75 m × 35.73 m × 11.87 m, $\lambda/10$ @ 30 MHz) | 2,381 verts, 4,558 tris (`N = 6,760` RWG) | `examples/boeing_737/planewave.cfg` | *(run on multi-core CPU or CUDA GPU)* |
+| [`examples/airbus_a380/`](airbus_a380/README.md) | Full-scale Airbus A380 PEC airframe (72.39 m × 78.82 m × 21.79 m, $\lambda/10$ @ 15 MHz) | 3,163 verts, 5,965 tris (`N = 8,786` RWG) | `examples/airbus_a380/planewave.cfg` | *(run on multi-core CPU or CUDA GPU)* |
 
----
+### External Model Sources
 
-## Boeing 737 Model Provenance & License
-
-- **Original Model File URL:** https://github.com/amvlab/aircraft-models/blob/main/models/B737_nologo.glb
-- **Direct Raw Download URL:** https://raw.githubusercontent.com/amvlab/aircraft-models/main/models/B737_nologo.glb
-- **Source Repository:** https://github.com/amvlab/aircraft-models
-- **Original License:** Creative Commons Attribution 4.0 International (CC BY 4.0) — https://creativecommons.org/licenses/by/4.0/ (Copyright (c) 2026 `amvlab`).
-- **Conversion to Gmsh (`boeing_737.msh`):**
-  1. Extracted the single triangle mesh from `B737_nologo.glb` (applying the glTF node scale `0.01` and rotation), converted from glTF Y-up to standard aerospace Z-up coordinates (`+X` nose, `±Y` wingspan, `+Z` vertical tail fin).
-  2. Loaded into **Gmsh 4.15.2** via STL import with `Coherence Mesh` (welding coincident vertices), tagged `Physical Surface("PEC_Boeing_737")`, and exported as **Gmsh MSH 4.1 ASCII** (`Mesh.Binary = 0`).
-  3. Verified with `gmsh examples/boeing_737.msh -check` (0 errors, 0 warnings, 0 degenerate triangles).
-
-You can inspect the mesh directly in Gmsh:
-
-```bash
-gmsh examples/boeing_737.msh
-```
-
-Or estimate its matrix dimensions and memory footprint before solving:
-
-```bash
-python3 utils/estimate_resources.py examples/boeing_737_planewave.cfg
-```
+- **Boeing 737 (`examples/boeing_737/boeing_737.msh`):** converted via Gmsh from https://github.com/amvlab/aircraft-models/blob/main/models/B737_nologo.glb (raw: https://raw.githubusercontent.com/amvlab/aircraft-models/main/models/B737_nologo.glb), licensed under CC BY 4.0 (see [`examples/boeing_737/README.md`](boeing_737/README.md) for full details).
+- **Airbus A380 (`examples/airbus_a380/airbus_a380.msh`):** converted via Gmsh from https://github.com/amvlab/aircraft-models/blob/main/models/A380_nologo.glb (raw: https://raw.githubusercontent.com/amvlab/aircraft-models/main/models/A380_nologo.glb), licensed under CC BY 4.0 (see [`examples/airbus_a380/README.md`](airbus_a380/README.md) for full details).

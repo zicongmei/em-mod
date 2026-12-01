@@ -1,6 +1,6 @@
 // Gmsh CAD geometry script for a 0.6 m x 0.6 m PEC square plate.
 // Generate an ASCII Gmsh .msh mesh (v2.2 or v4.1) for em-mod with:
-//   gmsh -2 -format msh41 examples/plate.geo -o examples/plate.msh
+//   gmsh -2 -format msh41 examples/plate/plate.geo -o examples/plate/plate.msh
 
 SetFactory("Built-in");
 

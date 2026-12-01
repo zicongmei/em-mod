@@ -52,6 +52,6 @@ EM_USE_FLOAT=1 PYTHONPATH=python_code python3 -m unittest discover -s python_cod
 PYTHONPATH=python_code python3 -m unittest discover -s python_code/tests -v
 
 # CLI on shared examples/ (all parameters live in the .cfg file)
-PYTHONPATH=python_code python3 -m td_efie_mod examples/planewave_template.cfg
-PYTHONPATH=python_code python3 -m td_efie_mod --config examples/wire_port_template.cfg
+PYTHONPATH=python_code python3 -m td_efie_mod examples/plate/planewave.cfg
+PYTHONPATH=python_code python3 -m td_efie_mod --config examples/monopole_plate/wire_port.cfg
 ```

@@ -12,7 +12,7 @@ Three independent implementations (**C11**, **Object-Oriented C++17**, and **Obj
   - Triangles (`elemType = 2`) and quads (`elemType = 3`, auto-split into 2 triangles) form PEC surfaces; 1D line elements (`elemType = 1`) form thin wires.
   - Per-wire radii can be encoded directly in 1D `$PhysicalNames` (e.g., `Physical Curve("wire_r=0.002")`), falling back to `--wire-radius` / `wire_radius`.
   - Surface-boundary 1D curves emitted by Gmsh along triangle edges are automatically ignored unless tagged in an explicit wire physical group (`wire`, `dipole`, `monopole`, `helix`, `rod`, `antenna`, `r=`, `radius=`).
-  - Ready-to-edit Gmsh CAD source scripts (`examples/*.geo`) are provided to regenerate or refine meshes via `gmsh -2 -format msh41`.
+  - Ready-to-edit Gmsh CAD source scripts (`examples/*/*.geo`) are provided to regenerate or refine meshes via `gmsh -2 -format msh41`.
 - **Unified spatial basis discretization**:
   - Rao–Wilton–Glisson (**RWG**) surface edge basis functions (Ch. 2 Eqs. 2.12–2.15).
   - **Piecewise triangular** thin-wire basis functions with reduced kernel $R_a = \sqrt{|\mathbf{r} - \mathbf{r}'|^2 + a^2}$ (Ch. 2 Eqs. 2.8–2.11).
@@ -36,7 +36,7 @@ Three independent implementations (**C11**, **Object-Oriented C++17**, and **Obj
 | [`c_code/`](c_code/README.md) | Procedural C11 + OpenMP | `c_code/packages/linsolve/` (CPU, LAPACK/BLAS, CUDA, custom vtable) | `c_code/packages/linsolve/include/em_ls_precision.h` (`EM_USE_FLOAT 0`) |
 | [`cpp_code/`](cpp_code/README.md) | From-scratch Object-Oriented C++17 + OpenMP | `cpp_code/linalg/` (`LinearSolver` & `MatrixOperator` ABCs, `BackendRegistry`, CPU, LAPACK, CUDA) | `cpp_code/linalg/include/linalg/precision.hpp` (`LINALG_USE_FLOAT 0`) |
 | [`python_code/`](python_code/README.md) | From-scratch Object-Oriented Python 3 (zero required third-party deps) | `python_code/linalg/` (`LinearSolver` & `MatrixOperator` ABCs, `BackendRegistry`, pure Python, optional NumPy/SciPy & CuPy CUDA) | `python_code/linalg/config.py` (`USE_SINGLE_PRECISION = False`) |
-| [`examples/`](examples/README.md) | Shared Gmsh meshes, CAD scripts, configs, and reference weight CSVs | `plate.msh`, `monopole_plate.msh`, `boeing_737.msh`, `*.geo`, `*.cfg`, reference weight CSVs | — |
+| [`examples/`](examples/README.md) | Shared Gmsh meshes, CAD scripts, configs, and reference weight CSVs (one subdir per example) | `examples/plate/`, `examples/monopole_plate/`, `examples/boeing_737/`, `examples/airbus_a380/` | — |
 | [`utils/`](utils/README.md) | Python 3 post-processing & planning utilities (zero third-party deps) | `current_distribution.py` (Gmsh `$ElementData`), `scattering_pattern.py` (Gmsh 3D balloon `$NodeData` RCS & Directivity), `estimate_resources.py` (matrix size & RAM/VRAM estimator) | — |
 
 ---
@@ -50,7 +50,7 @@ All mesh (`Gmsh .msh`), excitation, solver (`max_degree`, `scale_s`, `solver`, `
 ```bash
 make -C c_code -j8 test
 make -C c_code PRECISION=float test
-./c_code/build/em_mod examples/planewave_template.cfg
+./c_code/build/em_mod examples/plate/planewave.cfg
 ```
 
 ### 2. Object-Oriented C++17 (`cpp_code/`)
@@ -58,7 +58,7 @@ make -C c_code PRECISION=float test
 ```bash
 make -C cpp_code -j8 test
 make -C cpp_code PRECISION=float test
-./cpp_code/build/em_mod_cpp examples/wire_port_template.cfg
+./cpp_code/build/em_mod_cpp examples/monopole_plate/wire_port.cfg
 ```
 
 ### 3. Object-Oriented Python 3 (`python_code/`)
@@ -67,5 +67,5 @@ make -C cpp_code PRECISION=float test
 PYTHONPATH=python_code python3 -m unittest discover -s python_code/linalg/tests -v
 EM_USE_FLOAT=1 PYTHONPATH=python_code python3 -m unittest discover -s python_code/linalg/tests -v
 PYTHONPATH=python_code python3 -m unittest discover -s python_code/tests -v
-PYTHONPATH=python_code python3 -m td_efie_mod examples/planewave_template.cfg
+PYTHONPATH=python_code python3 -m td_efie_mod examples/plate/planewave.cfg
 ```

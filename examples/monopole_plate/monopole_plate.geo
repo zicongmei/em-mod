@@ -1,7 +1,7 @@
 // Gmsh CAD geometry script for a 0.5 m thin-wire monopole (radius 2 mm)
 // conformally attached to the center of a 1.0 m x 1.0 m PEC ground plate.
 // Generate an ASCII Gmsh .msh mesh (v2.2 or v4.1) for em-mod with:
-//   gmsh -2 -format msh41 examples/monopole_plate.geo -o examples/monopole_plate.msh
+//   gmsh -2 -format msh41 examples/monopole_plate/monopole_plate.geo -o examples/monopole_plate/monopole_plate.msh
 
 SetFactory("Built-in");
 

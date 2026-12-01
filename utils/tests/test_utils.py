@@ -44,9 +44,9 @@ from utils.scattering_pattern import (  # noqa: E402
 
 class TestUtilsCommon(unittest.TestCase):
     def test_laguerre_derivative_and_analytical_fourier(self) -> None:
-        mesh = ConductorMesh.load_msh(REPO_ROOT / "examples/plate.msh")
+        mesh = ConductorMesh.load_msh(REPO_ROOT / "examples/plate/plate.msh")
         space = BasisSpace(mesh)
-        sol = LaguerreSolution.load_csv(REPO_ROOT / "examples/plate_weights_laguerre.csv", space)
+        sol = LaguerreSolution.load_csv(REPO_ROOT / "examples/plate/plate_weights_laguerre.csv", space)
 
         # 1. Analytical dI_n/dt vs central finite difference of I_n(t)
         t_eval = 21.5e-9
@@ -83,9 +83,9 @@ class TestUtilsCommon(unittest.TestCase):
         self.assertLess(math.sqrt(err_num / err_den), 1e-5)
 
     def test_c_code_csv_alignment_and_sign_flip(self) -> None:
-        mesh = ConductorMesh.load_msh(REPO_ROOT / "examples/plate.msh")
+        mesh = ConductorMesh.load_msh(REPO_ROOT / "examples/plate/plate.msh")
         space = BasisSpace(mesh)
-        orig = LaguerreSolution.load_csv(REPO_ROOT / "examples/plate_weights_laguerre.csv", space)
+        orig = LaguerreSolution.load_csv(REPO_ROOT / "examples/plate/plate_weights_laguerre.csv", space)
 
         # Synthesize a scrambled c_code-style CSV with elem_a/elem_b swapped on odd rows
         with tempfile.TemporaryDirectory() as td:
@@ -125,8 +125,8 @@ class TestCurrentDistribution(unittest.TestCase):
 
             # 1. Time-domain current on monopole_plate.msh (exercises RWG + WIRE + JUNCTION fan)
             cfg_mono = CurrentDistributionConfig(
-                mesh_path=str(REPO_ROOT / "examples/monopole_plate.msh"),
-                weights_csv=str(REPO_ROOT / "examples/monopole_weights_laguerre.csv"),
+                mesh_path=str(REPO_ROOT / "examples/monopole_plate/monopole_plate.msh"),
+                weights_csv=str(REPO_ROOT / "examples/monopole_plate/monopole_weights_laguerre.csv"),
                 domain="time",
                 t_start=8e-9,
                 t_end=20e-9,
@@ -156,8 +156,8 @@ class TestCurrentDistribution(unittest.TestCase):
 
             # 2. Frequency-domain current on plate.msh
             cfg_plate = CurrentDistributionConfig(
-                mesh_path=str(REPO_ROOT / "examples/plate.msh"),
-                weights_csv=str(REPO_ROOT / "examples/plate_weights_laguerre.csv"),
+                mesh_path=str(REPO_ROOT / "examples/plate/plate.msh"),
+                weights_csv=str(REPO_ROOT / "examples/plate/plate_weights_laguerre.csv"),
                 domain="frequency",
                 frequencies_hz=[150e6, 200e6],
                 out_msh=str(tmp / "plate_freq_curr.msh"),
@@ -211,9 +211,9 @@ class TestScatteringPattern(unittest.TestCase):
 
             # 1. Bistatic RCS of PEC square plate under normal plane wave
             cfg_rcs = ScatteringPatternConfig(
-                mesh_path=str(REPO_ROOT / "examples/plate.msh"),
-                weights_csv=str(REPO_ROOT / "examples/plate_weights_laguerre.csv"),
-                solver_config=str(REPO_ROOT / "examples/planewave_template.cfg"),
+                mesh_path=str(REPO_ROOT / "examples/plate/plate.msh"),
+                weights_csv=str(REPO_ROOT / "examples/plate/plate_weights_laguerre.csv"),
+                solver_config=str(REPO_ROOT / "examples/plate/planewave.cfg"),
                 mode="rcs",
                 frequencies_hz=[150e6],
                 n_theta=19,
@@ -251,9 +251,9 @@ class TestScatteringPattern(unittest.TestCase):
 
             # 2. Radiation pattern of 0.5 m monopole on finite 1 m x 1 m ground plate (0.48 lambda)
             cfg_rad = ScatteringPatternConfig(
-                mesh_path=str(REPO_ROOT / "examples/monopole_plate.msh"),
-                weights_csv=str(REPO_ROOT / "examples/monopole_weights_laguerre.csv"),
-                solver_config=str(REPO_ROOT / "examples/wire_port_template.cfg"),
+                mesh_path=str(REPO_ROOT / "examples/monopole_plate/monopole_plate.msh"),
+                weights_csv=str(REPO_ROOT / "examples/monopole_plate/monopole_weights_laguerre.csv"),
+                solver_config=str(REPO_ROOT / "examples/monopole_plate/wire_port.cfg"),
                 mode="radiation",
                 frequencies_hz=[145e6],
                 n_theta=19,
@@ -286,7 +286,7 @@ class TestScatteringPattern(unittest.TestCase):
 class TestEstimateResources(unittest.TestCase):
     def test_mesh_and_parametric_estimates(self) -> None:
         # 1. Actual plate.msh solver config
-        cfg_plate = ResourceConfig.load(REPO_ROOT / "examples/planewave_template.cfg")
+        cfg_plate = ResourceConfig.load(REPO_ROOT / "examples/plate/planewave.cfg")
         rep_plate = estimate_resources(cfg_plate)
         self.assertEqual(rep_plate.num_bases, 40)
         self.assertEqual(rep_plate.num_rwg, 40)
@@ -297,7 +297,7 @@ class TestEstimateResources(unittest.TestCase):
         self.assertEqual(rep_plate.fp32.single_dense_matrix_bytes, 1600 * 4)
 
         # 2. Actual monopole_plate.msh solver config
-        cfg_mono = ResourceConfig.load(REPO_ROOT / "examples/wire_port_template.cfg")
+        cfg_mono = ResourceConfig.load(REPO_ROOT / "examples/monopole_plate/wire_port.cfg")
         rep_mono = estimate_resources(cfg_mono)
         self.assertEqual(rep_mono.num_bases, 48)
         self.assertEqual(rep_mono.num_rwg, 40)

@@ -46,8 +46,10 @@ Works directly on **any solver `.cfg` file** (actual Gmsh `.msh`) OR a parametri
 
 ```bash
 # Exact matrix & memory estimate from an actual Gmsh .msh job config
-python3 utils/estimate_resources.py examples/planewave_template.cfg
-python3 utils/estimate_resources.py examples/wire_port_template.cfg
+python3 utils/estimate_resources.py examples/plate/planewave.cfg
+python3 utils/estimate_resources.py examples/monopole_plate/wire_port.cfg
+python3 utils/estimate_resources.py examples/boeing_737/planewave.cfg
+python3 utils/estimate_resources.py examples/airbus_a380/planewave.cfg
 
 # Parametric planning estimate (e.g., N = 10,000, I = 100)
 python3 utils/estimate_resources.py utils/configs/estimate_parametric.cfg
