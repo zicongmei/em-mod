@@ -123,7 +123,7 @@ class TestCurrentDistribution(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
 
-            # 1. Time-domain current on monopole_plate.msh (exercises RWG + WIRE + JUNCTION fan)
+            # 1. Time-domain current on monopole_plate.msh (default: log_scale=True, include_vectors=False)
             cfg_mono = CurrentDistributionConfig(
                 mesh_path=str(REPO_ROOT / "examples/monopole_plate/monopole_plate.msh"),
                 weights_csv=str(REPO_ROOT / "examples/monopole_plate/monopole_weights_laguerre.csv"),
@@ -134,6 +134,8 @@ class TestCurrentDistribution(unittest.TestCase):
                 out_msh=str(tmp / "mono_curr.msh"),
                 out_summary_csv=str(tmp / "mono_curr.csv"),
             )
+            self.assertFalse(cfg_mono.include_vectors)
+            self.assertTrue(cfg_mono.log_scale)
             stats = generate_current_distribution(cfg_mono)
             self.assertEqual(int(stats["num_steps"]), 5)
             self.assertEqual(int(stats["num_triangles"]), 32)
@@ -144,29 +146,50 @@ class TestCurrentDistribution(unittest.TestCase):
             msh_text = (tmp / "mono_curr.msh").read_text(encoding="utf-8")
             self.assertIn("$MeshFormat", msh_text)
             self.assertIn("$ElementData", msh_text)
-            self.assertIn('"|J_surface| (A/m)"', msh_text)
-            self.assertIn('"J_surface (A/m)"', msh_text)
-            self.assertIn('"|I_wire| (A)"', msh_text)
-            self.assertIn('"I_wire (A)"', msh_text)
+            self.assertIn('"|J_surface| (dB A/m)"', msh_text)
+            self.assertIn('"|I_wire| (dB A)"', msh_text)
+            self.assertNotIn('"J_surface (A/m)"', msh_text)
+            self.assertNotIn('"I_wire (A)"', msh_text)
 
             # Confirm the exported post-processing .msh is still a valid Gmsh v2.2 mesh
             reloaded_mesh = ConductorMesh.load_msh(tmp / "mono_curr.msh")
             self.assertEqual(len(reloaded_mesh.triangles), 32)
             self.assertEqual(len(reloaded_mesh.wires), 8)
 
-            # 2. Frequency-domain current on plate.msh
+            # 1b. Linear scale + vector arrows explicitly enabled via .cfg
+            lin_cfg_path = tmp / "mono_lin_vec.cfg"
+            lin_cfg_path.write_text(
+                f"mesh = {REPO_ROOT / 'examples/monopole_plate/monopole_plate.msh'}\n"
+                f"weights_csv = {REPO_ROOT / 'examples/monopole_plate/monopole_weights_laguerre.csv'}\n"
+                f"domain = time\nt_start = 8e-9\nt_end = 12e-9\nn_times = 2\n"
+                f"log_scale = false\ninclude_vectors = true\n"
+                f"out_msh = {tmp / 'mono_lin_vec.msh'}\n",
+                encoding="utf-8",
+            )
+            cfg_lin = CurrentDistributionConfig.load(lin_cfg_path)
+            self.assertFalse(cfg_lin.log_scale)
+            self.assertTrue(cfg_lin.include_vectors)
+            generate_current_distribution(cfg_lin)
+            lin_text = (tmp / "mono_lin_vec.msh").read_text(encoding="utf-8")
+            self.assertIn('"|J_surface| (A/m)"', lin_text)
+            self.assertIn('"J_surface (A/m)"', lin_text)
+            self.assertIn('"|I_wire| (A)"', lin_text)
+            self.assertIn('"I_wire (A)"', lin_text)
+
+            # 2. Frequency-domain current on plate.msh (default log_scale=True, vectors=True test)
             cfg_plate = CurrentDistributionConfig(
                 mesh_path=str(REPO_ROOT / "examples/plate/plate.msh"),
                 weights_csv=str(REPO_ROOT / "examples/plate/plate_weights_laguerre.csv"),
                 domain="frequency",
                 frequencies_hz=[150e6, 200e6],
+                include_vectors=True,
                 out_msh=str(tmp / "plate_freq_curr.msh"),
             )
             stats_f = generate_current_distribution(cfg_plate)
             self.assertEqual(int(stats_f["num_steps"]), 2)
             self.assertGreater(stats_f["peak_J_surface"], 0.0)
             f_text = (tmp / "plate_freq_curr.msh").read_text(encoding="utf-8")
-            self.assertIn('"|J_surface(f)| (A*s/m)"', f_text)
+            self.assertIn('"|J_surface(f)| (dB A*s/m)"', f_text)
             self.assertIn('"Re{J_surface(f)} (A*s/m)"', f_text)
 
             # CLI rejects unknown parameter flags

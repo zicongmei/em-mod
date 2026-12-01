@@ -8,7 +8,7 @@ Pure Python 3 (zero third-party dependencies) companion utilities for `em-mod`. 
 
 Computes PEC **surface current density $\mathbf{J}_s$ [A/m]** (including both RWG bases and connected wire-to-surface junction radial fans) on triangles and **thin-wire current $\mathbf{I}_w$ [A]** on wire segments, in either the **time domain** (`domain = time`) or **frequency domain** (`domain = frequency`, via exact analytical Laguerre Fourier transform).
 
-Writes a self-contained **Gmsh `.msh` v2.2** file with `$ElementData` views (scalar magnitudes + 3D vector arrows, animated across time steps or frequencies) that opens directly in Gmsh:
+Writes a self-contained **Gmsh `.msh` v2.2** file with `$ElementData` views (default: log-scale `dB` scalar color map with `log_dynamic_range_db = 60` and `include_vectors = false`; set `log_scale = false` for linear units, `log_floor_db` for a fixed floor, and `include_vectors = true` to also export 3D vector arrows) that opens directly in Gmsh:
 
 ```bash
 python3 utils/current_distribution.py utils/configs/plate_current.cfg

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import sys
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 # Support direct execution (`python3 utils/current_distribution.py <cfg>`) and package import.
 _THIS_DIR = Path(__file__).resolve().parent
@@ -32,6 +32,7 @@ from utils.common import (  # noqa: E402
     Vec3,
     WireSurfaceJunctionBasis,
     WireTriangularBasis,
+    parse_bool,
     parse_cfg_file,
     parse_float_list,
     resolve_config_cli,
@@ -55,6 +56,12 @@ class CurrentDistributionConfig:
 
     # Frequency-domain sampling
     frequencies_hz: List[float] = field(default_factory=list)
+
+    # Display options
+    include_vectors: bool = False
+    log_scale: bool = True
+    log_dynamic_range_db: float = 60.0
+    log_floor_db: Optional[float] = None
 
     # Outputs
     out_msh: str = "current_distribution.msh"
@@ -96,6 +103,14 @@ class CurrentDistributionConfig:
             cfg.frequencies_hz = parse_float_list(kv["frequencies_hz"])
         elif "frequency_hz" in kv:
             cfg.frequencies_hz = parse_float_list(kv["frequency_hz"])
+        if "include_vectors" in kv:
+            cfg.include_vectors = parse_bool(kv["include_vectors"], default=False)
+        if "log_scale" in kv:
+            cfg.log_scale = parse_bool(kv["log_scale"], default=True)
+        if "log_dynamic_range_db" in kv:
+            cfg.log_dynamic_range_db = float(kv["log_dynamic_range_db"])
+        if "log_floor_db" in kv and kv["log_floor_db"]:
+            cfg.log_floor_db = float(kv["log_floor_db"])
         if "out_msh" in kv:
             cfg.out_msh = kv["out_msh"]
         if "out_summary_csv" in kv:
@@ -111,6 +126,10 @@ class CurrentDistributionConfig:
             raise ValueError(f"Unsupported domain {cfg.domain!r}; expected 'time' or 'frequency'.")
         if cfg.domain == "frequency" and not cfg.frequencies_hz:
             raise ValueError("Frequency-domain mode requires 'frequency_hz' or 'frequencies_hz'.")
+        if cfg.log_dynamic_range_db <= 0.0:
+            raise ValueError(
+                f"log_dynamic_range_db must be positive, got {cfg.log_dynamic_range_db}"
+            )
         return cfg
 
     def sample_times(self) -> List[float]:
@@ -324,6 +343,25 @@ def _build_base_msh_lines(mesh: ConductorMesh) -> Tuple[List[str], List[int], Li
     return lines, tri_eids, wire_eids
 
 
+def _to_db_values(
+    values: Sequence[float],
+    peak_global: float,
+    dynamic_range_db: float,
+    explicit_floor_db: Optional[float],
+) -> List[float]:
+    """Convert non-negative magnitudes to 20*log10(v) clamped at a clean dB floor."""
+    if explicit_floor_db is not None:
+        floor_db = explicit_floor_db
+        floor_amp = 10.0 ** (floor_db / 20.0)
+    elif peak_global > 0.0:
+        floor_db = 20.0 * math.log10(peak_global) - dynamic_range_db
+        floor_amp = peak_global * (10.0 ** (-dynamic_range_db / 20.0))
+    else:
+        floor_db = -dynamic_range_db
+        floor_amp = 0.0
+    return [20.0 * math.log10(v) if (v > floor_amp and v > 0.0) else floor_db for v in values]
+
+
 def generate_current_distribution(cfg: CurrentDistributionConfig) -> Dict[str, float]:
     """Run current distribution calculation and write Gmsh .msh (+ optional summary CSV)."""
     mesh = ConductorMesh.load_msh(cfg.mesh_path, default_wire_radius=cfg.wire_radius)
@@ -339,33 +377,62 @@ def generate_current_distribution(cfg: CurrentDistributionConfig) -> Dict[str, f
 
     if cfg.domain == "time":
         times = cfg.sample_times()
-        for step_idx, t in enumerate(times):
+        frames_t: List[Tuple[float, List[float], List[Vec3], List[float], List[Vec3]]] = []
+        for t in times:
             i_weights = sol.reconstruct_currents_at(t)
             j_tris, i_wires = evaluator.eval_real_fields(i_weights)
 
             if tri_eids:
                 j_mags = [v.norm() for v in j_tris]
-                _append_element_data_scalar(lines, "|J_surface| (A/m)", t, step_idx, tri_eids, j_mags)
-                _append_element_data_vector(lines, "J_surface (A/m)", t, step_idx, tri_eids, j_tris)
                 max_j = max(j_mags)
                 rms_j = math.sqrt(sum(m * m for m in j_mags) / len(j_mags))
             else:
+                j_mags = []
                 max_j = rms_j = 0.0
 
             if wire_eids:
                 w_mags = [v.norm() for v in i_wires]
-                _append_element_data_scalar(lines, "|I_wire| (A)", t, step_idx, wire_eids, w_mags)
-                _append_element_data_vector(lines, "I_wire (A)", t, step_idx, wire_eids, i_wires)
                 max_w = max(w_mags)
                 rms_w = math.sqrt(sum(m * m for m in w_mags) / len(w_mags))
             else:
+                w_mags = []
                 max_w = rms_w = 0.0
 
             peak_js_global = max(peak_js_global, max_j)
             peak_iw_global = max(peak_iw_global, max_w)
             summary_rows.append((t, max_j, rms_j, max_w, rms_w))
+            frames_t.append(
+                (t, j_mags, j_tris if cfg.include_vectors else [], w_mags, i_wires if cfg.include_vectors else [])
+            )
+
+        surf_view = "|J_surface| (dB A/m)" if cfg.log_scale else "|J_surface| (A/m)"
+        wire_view = "|I_wire| (dB A)" if cfg.log_scale else "|I_wire| (A)"
+
+        for step_idx, (t, j_mags, j_tris, w_mags, i_wires) in enumerate(frames_t):
+            if tri_eids:
+                surf_vals = (
+                    _to_db_values(j_mags, peak_js_global, cfg.log_dynamic_range_db, cfg.log_floor_db)
+                    if cfg.log_scale
+                    else j_mags
+                )
+                _append_element_data_scalar(lines, surf_view, t, step_idx, tri_eids, surf_vals)
+                if cfg.include_vectors:
+                    _append_element_data_vector(lines, "J_surface (A/m)", t, step_idx, tri_eids, j_tris)
+
+            if wire_eids:
+                wire_vals = (
+                    _to_db_values(w_mags, peak_iw_global, cfg.log_dynamic_range_db, cfg.log_floor_db)
+                    if cfg.log_scale
+                    else w_mags
+                )
+                _append_element_data_scalar(lines, wire_view, t, step_idx, wire_eids, wire_vals)
+                if cfg.include_vectors:
+                    _append_element_data_vector(lines, "I_wire (A)", t, step_idx, wire_eids, i_wires)
     else:
-        for step_idx, freq in enumerate(cfg.frequencies_hz):
+        frames_f: List[
+            Tuple[float, List[float], List[Vec3], List[Vec3], List[float], List[Vec3], List[Vec3]]
+        ] = []
+        for freq in cfg.frequencies_hz:
             phasors = sol.fourier_currents(freq)
             j_tris_c, i_wires_c = evaluator.eval_complex_fields(phasors)
 
@@ -374,20 +441,12 @@ def generate_current_distribution(cfg: CurrentDistributionConfig) -> Dict[str, f
                     math.sqrt(abs(jx) ** 2 + abs(jy) ** 2 + abs(jz) ** 2)
                     for jx, jy, jz in j_tris_c
                 ]
-                j_re = [Vec3(jx.real, jy.real, jz.real) for jx, jy, jz in j_tris_c]
-                j_im = [Vec3(jx.imag, jy.imag, jz.imag) for jx, jy, jz in j_tris_c]
-                _append_element_data_scalar(
-                    lines, "|J_surface(f)| (A*s/m)", freq, step_idx, tri_eids, j_mags
-                )
-                _append_element_data_vector(
-                    lines, "Re{J_surface(f)} (A*s/m)", freq, step_idx, tri_eids, j_re
-                )
-                _append_element_data_vector(
-                    lines, "Im{J_surface(f)} (A*s/m)", freq, step_idx, tri_eids, j_im
-                )
+                j_re = [Vec3(jx.real, jy.real, jz.real) for jx, jy, jz in j_tris_c] if cfg.include_vectors else []
+                j_im = [Vec3(jx.imag, jy.imag, jz.imag) for jx, jy, jz in j_tris_c] if cfg.include_vectors else []
                 max_j = max(j_mags)
                 rms_j = math.sqrt(sum(m * m for m in j_mags) / len(j_mags))
             else:
+                j_mags, j_re, j_im = [], [], []
                 max_j = rms_j = 0.0
 
             if wire_eids:
@@ -395,25 +454,44 @@ def generate_current_distribution(cfg: CurrentDistributionConfig) -> Dict[str, f
                     math.sqrt(abs(ix) ** 2 + abs(iy) ** 2 + abs(iz) ** 2)
                     for ix, iy, iz in i_wires_c
                 ]
-                w_re = [Vec3(ix.real, iy.real, iz.real) for ix, iy, iz in i_wires_c]
-                w_im = [Vec3(ix.imag, iy.imag, iz.imag) for ix, iy, iz in i_wires_c]
-                _append_element_data_scalar(
-                    lines, "|I_wire(f)| (A*s)", freq, step_idx, wire_eids, w_mags
-                )
-                _append_element_data_vector(
-                    lines, "Re{I_wire(f)} (A*s)", freq, step_idx, wire_eids, w_re
-                )
-                _append_element_data_vector(
-                    lines, "Im{I_wire(f)} (A*s)", freq, step_idx, wire_eids, w_im
-                )
+                w_re = [Vec3(ix.real, iy.real, iz.real) for ix, iy, iz in i_wires_c] if cfg.include_vectors else []
+                w_im = [Vec3(ix.imag, iy.imag, iz.imag) for ix, iy, iz in i_wires_c] if cfg.include_vectors else []
                 max_w = max(w_mags)
                 rms_w = math.sqrt(sum(m * m for m in w_mags) / len(w_mags))
             else:
+                w_mags, w_re, w_im = [], [], []
                 max_w = rms_w = 0.0
 
             peak_js_global = max(peak_js_global, max_j)
             peak_iw_global = max(peak_iw_global, max_w)
             summary_rows.append((freq, max_j, rms_j, max_w, rms_w))
+            frames_f.append((freq, j_mags, j_re, j_im, w_mags, w_re, w_im))
+
+        surf_view = "|J_surface(f)| (dB A*s/m)" if cfg.log_scale else "|J_surface(f)| (A*s/m)"
+        wire_view = "|I_wire(f)| (dB A*s)" if cfg.log_scale else "|I_wire(f)| (A*s)"
+
+        for step_idx, (freq, j_mags, j_re, j_im, w_mags, w_re, w_im) in enumerate(frames_f):
+            if tri_eids:
+                surf_vals = (
+                    _to_db_values(j_mags, peak_js_global, cfg.log_dynamic_range_db, cfg.log_floor_db)
+                    if cfg.log_scale
+                    else j_mags
+                )
+                _append_element_data_scalar(lines, surf_view, freq, step_idx, tri_eids, surf_vals)
+                if cfg.include_vectors:
+                    _append_element_data_vector(lines, "Re{J_surface(f)} (A*s/m)", freq, step_idx, tri_eids, j_re)
+                    _append_element_data_vector(lines, "Im{J_surface(f)} (A*s/m)", freq, step_idx, tri_eids, j_im)
+
+            if wire_eids:
+                wire_vals = (
+                    _to_db_values(w_mags, peak_iw_global, cfg.log_dynamic_range_db, cfg.log_floor_db)
+                    if cfg.log_scale
+                    else w_mags
+                )
+                _append_element_data_scalar(lines, wire_view, freq, step_idx, wire_eids, wire_vals)
+                if cfg.include_vectors:
+                    _append_element_data_vector(lines, "Re{I_wire(f)} (A*s)", freq, step_idx, wire_eids, w_re)
+                    _append_element_data_vector(lines, "Im{I_wire(f)} (A*s)", freq, step_idx, wire_eids, w_im)
 
     out_msh = Path(cfg.out_msh)
     out_msh.parent.mkdir(parents=True, exist_ok=True)
@@ -452,11 +530,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         cfg = CurrentDistributionConfig.load(cfg_path)
         stats = generate_current_distribution(cfg)
+        scale_str = "log(dB)" if cfg.log_scale else "linear"
+        vec_str = "on" if cfg.include_vectors else "off"
         print(
-            f"[current_distribution] domain={cfg.domain}, steps={int(stats['num_steps'])}, "
-            f"tris={int(stats['num_triangles'])}, wires={int(stats['num_wires'])}, "
-            f"peak_|J_s|={stats['peak_J_surface']:.6g}, peak_|I_w|={stats['peak_I_wire']:.6g} "
-            f"-> {cfg.out_msh}"
+            f"[current_distribution] domain={cfg.domain}, scale={scale_str}, vectors={vec_str}, "
+            f"steps={int(stats['num_steps'])}, tris={int(stats['num_triangles'])}, "
+            f"wires={int(stats['num_wires'])}, peak_|J_s|={stats['peak_J_surface']:.6g}, "
+            f"peak_|I_w|={stats['peak_I_wire']:.6g} -> {cfg.out_msh}"
         )
         if cfg.out_summary_csv:
             print(f"[current_distribution] wrote summary CSV -> {cfg.out_summary_csv}")
