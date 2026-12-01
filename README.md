@@ -36,7 +36,7 @@ Three independent implementations (**C11**, **Object-Oriented C++17**, and **Obj
 | [`c_code/`](c_code/README.md) | Procedural C11 + OpenMP | `c_code/packages/linsolve/` (CPU, LAPACK/BLAS, CUDA, custom vtable) | `c_code/packages/linsolve/include/em_ls_precision.h` (`EM_USE_FLOAT 0`) |
 | [`cpp_code/`](cpp_code/README.md) | From-scratch Object-Oriented C++17 + OpenMP | `cpp_code/linalg/` (`LinearSolver` & `MatrixOperator` ABCs, `BackendRegistry`, CPU, LAPACK, CUDA) | `cpp_code/linalg/include/linalg/precision.hpp` (`LINALG_USE_FLOAT 0`) |
 | [`python_code/`](python_code/README.md) | From-scratch Object-Oriented Python 3 (zero required third-party deps) | `python_code/linalg/` (`LinearSolver` & `MatrixOperator` ABCs, `BackendRegistry`, pure Python, optional NumPy/SciPy & CuPy CUDA) | `python_code/linalg/config.py` (`USE_SINGLE_PRECISION = False`) |
-| `examples/` | Shared Gmsh meshes, CAD scripts, configs, and reference weight CSVs | `plate.msh`, `plate.geo`, `monopole_plate.msh`, `monopole_plate.geo`, `planewave_template.cfg`, `wire_port_template.cfg`, `plate_weights_laguerre.csv`, `plate_weights_time.csv`, `monopole_weights_laguerre.csv`, `monopole_weights_time.csv` | — |
+| [`examples/`](examples/README.md) | Shared Gmsh meshes, CAD scripts, configs, and reference weight CSVs | `plate.msh`, `monopole_plate.msh`, `boeing_737.msh`, `*.geo`, `*.cfg`, reference weight CSVs | — |
 | [`utils/`](utils/README.md) | Python 3 post-processing & planning utilities (zero third-party deps) | `current_distribution.py` (Gmsh `$ElementData`), `scattering_pattern.py` (Gmsh 3D balloon `$NodeData` RCS & Directivity), `estimate_resources.py` (matrix size & RAM/VRAM estimator) | — |
 
 ---
