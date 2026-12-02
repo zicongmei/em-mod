@@ -1,0 +1,4 @@
+# Never commit personal GCP project IDs, bucket names, or credentials
+personal_env
+personal_env.*
+!personal_env.example

@@ -13,13 +13,19 @@
 #     [--repo-url https://github.com/<owner>/em-mod.git]
 set -euo pipefail
 
-PROJECT=""
-ZONE="us-central1-a"
-PREFIX="em-mod-mpi"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CLUSTER_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${CLUSTER_DIR}/.." && pwd)"
+# shellcheck disable=SC1091
+source "${CLUSTER_DIR}/load_personal_env.sh" "$@"
+
+PROJECT="${GCP_PROJECT_ID:-}"
+ZONE="${GCP_ZONE:-us-central1-a}"
+PREFIX="${GCP_CLUSTER_PREFIX:-em-mod-mpi}"
 COUNT=2
 GPUS_PER_NODE=1
 GPU_ARCH="sm_75"
-REPO_URL=""
+REPO_URL="${EM_MOD_REPO_URL:-}"
 BUILD_TD=1
 BUILD_FD=1
 
@@ -39,6 +45,7 @@ Options:
   --repo-url <url>       Git URL to clone on every VM (default: current git origin)
   --no-td                Skip building time_domain/c_code
   --no-fd                Skip building freq_domain/rwg/c_code and freq_domain/hob/c_code
+  --env-file <path>      Path to personal_env file (default: cluster/personal_env)
   -h, --help             Show this help message
 EOF
 }
@@ -54,19 +61,18 @@ while [[ $# -gt 0 ]]; do
     --repo-url)      REPO_URL="$2"; shift 2 ;;
     --no-td)         BUILD_TD=0; shift ;;
     --no-fd)         BUILD_FD=0; shift ;;
+    --env-file)      shift 2 ;;
+    --env-file=*)    shift ;;
     -h|--help)       usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
 done
 
 if [[ -z "${PROJECT}" ]]; then
-  echo "Error: --project is required." >&2
+  echo "Error: --project (or GCP_PROJECT_ID in cluster/personal_env) is required." >&2
   usage >&2
   exit 1
 fi
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
 if [[ -z "${REPO_URL}" ]]; then
   if git -C "${REPO_ROOT}" remote get-url origin >/dev/null 2>&1; then

@@ -1,0 +1,38 @@
+# Copy this file to cluster/personal_env and fill in your personal GCP values:
+#   cp cluster/personal_env.example cluster/personal_env
+#
+# cluster/personal_env is git-ignored so project IDs and bucket names are never
+# committed. All scripts under cluster/ load it automatically, and any CLI flag
+# (e.g. --project, --bucket, --zone) overrides the value set here.
+
+# Required for all scripts (image_build, flex_start, on_demand)
+GCP_PROJECT_ID="YOUR_GCP_PROJECT_ID"
+
+# Required for flex_start scripts (bucket name with or without gs://)
+GCS_BUCKET="YOUR_GCS_BUCKET"
+
+# Default GCP region and zone
+GCP_REGION="us-central1"
+GCP_ZONE="us-central1-a"
+
+# Optional: pin a specific zone for flex_start Cloud Batch jobs.
+# Leave empty ("") to let DWS Flex-start schedule across any zone in GCP_REGION.
+GCP_FLEX_ZONE=""
+
+# Optional: custom GCE image family / full image URI (built via cluster/image_build/build_image.sh)
+GCP_IMAGE_FAMILY="em-mod-gpu"
+# GCP_IMAGE="projects/YOUR_GCP_PROJECT_ID/global/images/family/em-mod-gpu"
+
+# Optional: Cloud Batch service account name/email and VPC settings
+GCP_SA_NAME="em-mod-batch"
+# GCP_SERVICE_ACCOUNT="em-mod-batch@YOUR_GCP_PROJECT_ID.iam.gserviceaccount.com"
+GCP_NETWORK="default"
+GCP_SUBNETWORK=""
+GCP_NETWORK_TAG="em-mod-batch"
+
+# Optional: Git repo/branch override (defaults to current git origin and branch)
+# EM_MOD_REPO_URL="https://github.com/YOUR_ORG/em-mod.git"
+# EM_MOD_BRANCH="main"
+
+# Optional: defaults for cluster/on_demand/scripts/setup_mpi_cluster.sh
+GCP_CLUSTER_PREFIX="em-mod-mpi"
