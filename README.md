@@ -40,6 +40,8 @@ All time-domain solvers, shared Gmsh examples, and post-processing utilities liv
 | [`time_domain/python_code/`](time_domain/python_code/README.md) | From-scratch Object-Oriented Python 3 (zero required third-party deps) | `time_domain/python_code/linalg/` (`LinearSolver` & `MatrixOperator` ABCs, `BackendRegistry`, pure Python, optional NumPy/SciPy & CuPy CUDA) | `time_domain/python_code/linalg/config.py` (`USE_SINGLE_PRECISION = False`) |
 | [`time_domain/examples/`](time_domain/examples/README.md) | Shared Gmsh meshes, CAD scripts, configs, and reference weight CSVs (one subdir per example) | `examples/plate/`, `examples/monopole_plate/`, `examples/boeing_737/`, `examples/airbus_a380/` | — |
 | [`time_domain/utils/`](time_domain/utils/README.md) | Python 3 post-processing & planning utilities (zero third-party deps) | `current_distribution.py` (Gmsh `$ElementData`), `scattering_pattern.py` (Gmsh 3D balloon `$NodeData` RCS & Directivity), `estimate_resources.py` (matrix size & RAM/VRAM estimator) | — |
+| [`freq_domain/`](freq_domain/README.md) | Pure C11 Frequency-Domain EFIE MoM sweep solver + Fourier-transform comparison tool | Single-node CPU/LAPACK (`zgetrf_`/`cgetrf_`) and multi-VM GPU MPI + NCCL + NVIDIA `cuSOLVERMp` (`CUDA_C_64F`/`CUDA_C_32F`) | `freq_domain/c_code/include/em_precision.h` (`EM_USE_FLOAT 0`) |
+| [`cluster/`](cluster/README.md) | Multi-VM GCP GPU cluster provisioning (Terraform + bash scripts) | OpenMPI + NCCL + `cuSOLVERMp` VM bootstrap, passwordless MPI SSH setup, and `mpirun` launcher | — |
 
 ---
 

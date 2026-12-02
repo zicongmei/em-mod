@@ -1,0 +1,8 @@
+# Never commit Terraform state, plugins, or local variable overrides containing project IDs
+terraform/.terraform/
+terraform/.terraform.lock.hcl
+terraform/*.tfstate
+terraform/*.tfstate.*
+terraform/*.tfvars
+!terraform/terraform.tfvars.example
+terraform/crash.log

@@ -1,0 +1,25 @@
+# Copy this file to terraform.tfvars and set your GCP project ID:
+#   cp terraform.tfvars.example terraform.tfvars
+#   terraform init && terraform plan && terraform apply
+
+project_id   = "YOUR_GCP_PROJECT_ID"
+region       = "us-central1"
+zone         = "us-central1-a"
+cluster_name = "em-mod-mpi"
+node_count   = 2
+
+# Default: 1x NVIDIA Tesla T4 (16 GiB VRAM) per VM
+machine_type = "n1-standard-8"
+gpu_type     = "nvidia-tesla-t4"
+gpu_count    = 1
+
+# Example: NVIDIA L4 (24 GiB VRAM, built-in GPU -> gpu_count = 0)
+# machine_type = "g2-standard-8"
+# gpu_count    = 0
+
+# Example: NVIDIA A100 40 GiB (built-in GPU -> gpu_count = 0)
+# machine_type = "a2-highgpu-1g"
+# gpu_count    = 0
+
+boot_disk_size_gb = 100
+enable_spot       = false
