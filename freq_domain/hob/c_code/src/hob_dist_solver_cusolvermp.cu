@@ -244,7 +244,9 @@ int hob_dist_create(const hob_dist_layout_t *layout, int verbose,
     size_t loc_elems = ctx->lay.lld * ctx->lay.loc_n;
     size_t z_bytes = (loc_elems > 0 ? loc_elems : 1) * sizeof(em_cplx_t);
     size_t b_elems = (lm > 0) ? lm : 1;
-    size_t ipiv_elems = lm + ctx->lay.mb;
+    size_t ipiv_r = lm + ctx->lay.mb;
+    size_t ipiv_c = ctx->lay.loc_n + ctx->lay.nb;
+    size_t ipiv_elems = (ipiv_r > ipiv_c) ? ipiv_r : ipiv_c;
     if (ipiv_elems < 1) ipiv_elems = 1;
 
     ctx->row_glob = (size_t *)malloc(b_elems * sizeof(size_t));
@@ -790,15 +792,48 @@ int hob_dist_ooc_factor_panel(hob_dist_ooc_ctx_t *ctx,
         return HOB_ERR_SOLVER;
     }
 
-    /* On 1 x nranks grid, rank 0 has myrow=0 so d_ipiv[0..slab_cols-1] holds all pivots */
-    if (ctx->rank == 0) {
-        if (cudaMemcpy(h_ipiv_out, ctx->d_ipiv, slab_cols * sizeof(int64_t),
-                       cudaMemcpyDeviceToHost) != cudaSuccess) {
-            return HOB_ERR_SOLVER;
+    /*
+     * In cuSOLVERMp, d_ipiv is distributed 1D block-cyclic by columns (LOCc,
+     * block size nb) across process row 0. Gather local pivot slices into the
+     * global slab pivot vector h_ipiv_out[0..slab_cols-1] on every rank.
+     */
+    size_t my_loc_cols = hob_calc_numroc(slab_cols, ctx->nb, ctx->rank, ctx->nranks);
+    int64_t *h_loc = NULL;
+    int64_t *h_tmp = (int64_t *)calloc(slab_cols, sizeof(int64_t));
+    if (!h_tmp) return HOB_ERR_ALLOC;
+
+    int copy_ok = 1;
+    if (my_loc_cols > 0) {
+        h_loc = (int64_t *)malloc(my_loc_cols * sizeof(int64_t));
+        if (!h_loc) {
+            copy_ok = 0;
+        } else if (cudaMemcpy(h_loc, ctx->d_ipiv, my_loc_cols * sizeof(int64_t),
+                              cudaMemcpyDeviceToHost) != cudaSuccess) {
+            copy_ok = 0;
+        } else {
+            for (size_t lc = 0; lc < my_loc_cols; ++lc) {
+                size_t lb = lc / ctx->nb;
+                size_t off = lc % ctx->nb;
+                size_t gc = (lb * (size_t)ctx->nranks + (size_t)ctx->rank) * ctx->nb + off;
+                if (gc < slab_cols) {
+                    h_tmp[gc] = h_loc[lc];
+                }
+            }
         }
+        free(h_loc);
     }
-    MPI_Bcast(h_ipiv_out, (int)slab_cols, MPI_INT64_T, 0, ctx->comm);
-    return HOB_OK;
+
+    int all_copy_ok = 0;
+    MPI_Allreduce(&copy_ok, &all_copy_ok, 1, MPI_INT, MPI_MIN, ctx->comm);
+    if (!all_copy_ok) {
+        free(h_tmp);
+        return HOB_ERR_SOLVER;
+    }
+
+    int mrc = MPI_Allreduce(h_tmp, h_ipiv_out, (int)slab_cols, MPI_INT64_T,
+                            MPI_SUM, ctx->comm);
+    free(h_tmp);
+    return (mrc == MPI_SUCCESS) ? HOB_OK : HOB_ERR_SOLVER;
 }
 
 int hob_dist_ooc_download_slab(hob_dist_ooc_ctx_t *ctx,
