@@ -662,8 +662,13 @@ __global__ static void kernel_td_mid_pairs(
     const size_t pid = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
     if (pid >= n_pairs) return;
 
-    const uint32_t p = pair_p[pid];
-    const uint32_t q = pair_q[pid];
+    const uint32_t p_orig = pair_p[pid];
+    const uint32_t q_orig = pair_q[pid];
+    /* Canonical Wilton orientation (outer on min(p,q), analytical on max(p,q))
+     * guarantees exact symmetry matching CPU p <= q assembly. */
+    const int swapped = (!symmetric_upper && p_orig > q_orig);
+    const uint32_t p = swapped ? q_orig : p_orig;
+    const uint32_t q = swapped ? p_orig : q_orig;
     const int np_b = (int)b_cnt[p];
     const int nq_b = (int)b_cnt[q];
 
@@ -706,6 +711,8 @@ __global__ static void kernel_td_mid_pairs(
             const em_real_t db = g_sum * dm * b_div[(size_t)q * TD_ASM_MAX_TRIB + (size_t)in];
             if (symmetric_upper) {
                 td_dev_scatter_pair_both(row_map, col_map, lld, d_A, d_B, m, n, da, db);
+            } else if (swapped) {
+                td_dev_add_ab(row_map, col_map, lld, d_A, d_B, n, m, da, db);
             } else {
                 td_dev_add_ab(row_map, col_map, lld, d_A, d_B, m, n, da, db);
             }
@@ -746,8 +753,13 @@ __global__ static void kernel_td_near_pairs(
     const size_t pid = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
     if (pid >= n_pairs) return;
 
-    const uint32_t p = pair_p[pid];
-    const uint32_t q = pair_q[pid];
+    const uint32_t p_orig = pair_p[pid];
+    const uint32_t q_orig = pair_q[pid];
+    /* Canonical Wilton orientation (outer on min(p,q), analytical on max(p,q))
+     * guarantees exact symmetry matching CPU p <= q assembly. */
+    const int swapped = (!symmetric_upper && p_orig > q_orig);
+    const uint32_t p = swapped ? q_orig : p_orig;
+    const uint32_t q = swapped ? p_orig : q_orig;
     const int np_b = (int)b_cnt[p];
     const int nq_b = (int)b_cnt[q];
 
@@ -847,6 +859,8 @@ __global__ static void kernel_td_near_pairs(
                 const em_real_t db = pb[im * TD_ASM_MAX_TRIB + in];
                 if (symmetric_upper) {
                     td_dev_scatter_pair_both(row_map, col_map, lld, d_A, d_B, m, n, da, db);
+                } else if (swapped) {
+                    td_dev_add_ab(row_map, col_map, lld, d_A, d_B, n, m, da, db);
                 } else {
                     td_dev_add_ab(row_map, col_map, lld, d_A, d_B, m, n, da, db);
                 }

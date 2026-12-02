@@ -690,7 +690,8 @@ static int assemble_matrices_into(const em_geom_t *g, const em_basis_set_t *b,
                            ? (tgt->lld * tgt->loc_n)
                            : (tgt->N * tgt->N);
     if (loc_elems == 0) {
-        if (out_z_on_device && d_slab_ext && combine_z_on_dev) {
+        if (out_z_on_device && d_slab_ext && combine_z_on_dev &&
+            g->num_segs == 0 && b->num_junc == 0) {
             *out_z_on_device = 1;
         }
         return EM_OK;
@@ -2695,9 +2696,12 @@ static int mod_ooc_build_and_factor(
         if (rc != EM_OK) break;
 
 #ifdef EM_ENABLE_MPI
-        if (use_dist && !z_on_device) {
-            rc = em_dist_ooc_upload_slab(st->dist_ctx, h_alpha_slab, loc_k);
-            rc = mod_ooc_sync_rc(st, rc);
+        if (use_dist) {
+            int up_rc = EM_OK;
+            if (!z_on_device) {
+                up_rc = em_dist_ooc_upload_slab(st->dist_ctx, h_alpha_slab, loc_k);
+            }
+            rc = mod_ooc_sync_rc(st, up_rc);
             if (rc != EM_OK) break;
         }
 #endif
