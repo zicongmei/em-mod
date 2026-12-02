@@ -1823,11 +1823,8 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
     int use_dist = 0;
 #ifdef EM_ENABLE_MPI
     em_dist_get_rank_size(&mpi_rank, &mpi_size);
-    if (!cfg.backend || cfg.backend[0] == '\0' ||
-        strcmp(cfg.backend, "auto") == 0 ||
-        strcmp(cfg.backend, "cuda") == 0 ||
-        strcmp(cfg.backend, "mpi") == 0 ||
-        strcmp(cfg.backend, "cusolvermp") == 0) {
+    if (cfg.backend == EM_LS_BACKEND_AUTO ||
+        cfg.backend == EM_LS_BACKEND_CUDA) {
         use_dist = 1;
     }
     em_dist_layout_t dist_lay;

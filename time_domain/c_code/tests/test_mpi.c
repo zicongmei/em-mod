@@ -56,7 +56,7 @@ static int run_case(const char *name, const char *msh_path, int is_wire_port,
     em_mod_config_t cfg_dist;
     em_mod_config_default(&cfg_dist);
     cfg_dist.max_degree = max_deg;
-    cfg_dist.backend = "cuda";
+    cfg_dist.backend = EM_LS_BACKEND_CUDA;
     cfg_dist.verbose = (rank == 0) ? 1 : 0;
 
     em_mod_solution_t sol_dist;
@@ -75,7 +75,7 @@ static int run_case(const char *name, const char *msh_path, int is_wire_port,
         em_mod_config_t cfg_ref;
         em_mod_config_default(&cfg_ref);
         cfg_ref.max_degree = max_deg;
-        cfg_ref.backend = "cpu";
+        cfg_ref.backend = EM_LS_BACKEND_CPU;
         cfg_ref.verbose = 0;
 
         em_mod_solution_t sol_ref;
