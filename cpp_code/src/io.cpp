@@ -89,8 +89,11 @@ JobConfig JobConfig::load_from_file(const std::string& path) {
         else if (key == "threads") cfg.threads = std::stoi(val);
         else if (key == "verbose") cfg.solver_opts.verbose = parse_bool(val);
         else if (key == "quad_tri_far") cfg.solver_opts.quadrature.tri_far_points = static_cast<std::size_t>(std::stoull(val));
+        else if (key == "quad_tri_mid") cfg.solver_opts.quadrature.tri_mid_points = static_cast<std::size_t>(std::stoull(val));
         else if (key == "quad_tri_near") cfg.solver_opts.quadrature.tri_near_points = static_cast<std::size_t>(std::stoull(val));
         else if (key == "quad_tri_self") cfg.solver_opts.quadrature.tri_self_points = static_cast<std::size_t>(std::stoull(val));
+        else if (key == "near_ratio") cfg.solver_opts.quadrature.near_distance_ratio = std::stod(val);
+        else if (key == "mid_ratio") cfg.solver_opts.quadrature.mid_distance_ratio = std::stod(val);
         else if (key == "quad_wire_far") cfg.solver_opts.quadrature.wire_quad_order = static_cast<std::size_t>(std::stoull(val));
         else if (key == "quad_wire_near") cfg.solver_opts.quadrature.wire_near_order = static_cast<std::size_t>(std::stoull(val));
         else if (key == "quad_junc_duffy") {

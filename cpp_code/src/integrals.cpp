@@ -1,4 +1,5 @@
 #include "mod_em/integrals.hpp"
+#include "mod_em/march_cuda.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -164,6 +165,7 @@ GalerkinInteractionEngine::GalerkinInteractionEngine(const BasisSpace& space,
       temporal_(temporal),
       opts_(quad_opts),
       tri_far_(TriangleQuadratureRule::create(quad_opts.tri_far_points)),
+      tri_mid_(TriangleQuadratureRule::create(quad_opts.tri_mid_points)),
       tri_near_(TriangleQuadratureRule::create(quad_opts.tri_near_points)),
       tri_self_(TriangleQuadratureRule::create(quad_opts.tri_self_points)),
       wire_far_(quad_opts.wire_quad_order),
@@ -191,6 +193,7 @@ void GalerkinInteractionEngine::build_quadrature_caches() {
         }
     };
     fill_tri_cache(tri_far_, tri_far_cache_);
+    fill_tri_cache(tri_mid_, tri_mid_cache_);
     fill_tri_cache(tri_near_, tri_near_cache_);
     fill_tri_cache(tri_self_, tri_self_cache_);
 
@@ -238,13 +241,37 @@ void GalerkinInteractionEngine::build_quadrature_caches() {
     }
 }
 
-bool GalerkinInteractionEngine::triangles_are_near(std::size_t p, std::size_t q) const noexcept {
-    if (p == q) return true;
+int GalerkinInteractionEngine::classify_tri_pair(std::size_t p, std::size_t q) const noexcept {
+    if (p == q) return 0;
     const auto& tp = space_.mesh().triangles()[p];
     const auto& tq = space_.mesh().triangles()[q];
     const double d = tp.centroid().distance_to(tq.centroid());
     const double ref = std::max(tp.diameter(), tq.diameter());
-    return d < opts_.near_distance_ratio * ref;
+    if (d < opts_.near_distance_ratio * ref) return 0;
+    if (d < opts_.mid_distance_ratio * ref) return 1;
+    return 2;
+}
+
+int GalerkinInteractionEngine::classify_tri_wire(std::size_t tri_id,
+                                                 std::size_t wire_id) const noexcept {
+    const auto& tp = space_.mesh().triangles()[tri_id];
+    const auto& wq = space_.mesh().wires()[wire_id];
+    const double d = tp.centroid().distance_to(wq.midpoint());
+    const double ref = std::max(tp.diameter(), wq.length());
+    if (d < opts_.near_distance_ratio * ref) return 0;
+    if (d < opts_.mid_distance_ratio * ref) return 1;
+    return 2;
+}
+
+const GalerkinInteractionEngine::TriQuadCache& GalerkinInteractionEngine::tri_cache_for_tier(
+    int tier, std::size_t tri_id) const noexcept {
+    if (tier == 0) return tri_near_cache_[tri_id];
+    if (tier == 1) return tri_mid_cache_[tri_id];
+    return tri_far_cache_[tri_id];
+}
+
+bool GalerkinInteractionEngine::triangles_are_near(std::size_t p, std::size_t q) const noexcept {
+    return classify_tri_pair(p, q) == 0;
 }
 
 bool GalerkinInteractionEngine::wires_are_near(std::size_t p, std::size_t q) const noexcept {
@@ -258,11 +285,7 @@ bool GalerkinInteractionEngine::wires_are_near(std::size_t p, std::size_t q) con
 
 bool GalerkinInteractionEngine::tri_wire_are_near(std::size_t tri_id,
                                                   std::size_t wire_id) const noexcept {
-    const auto& tp = space_.mesh().triangles()[tri_id];
-    const auto& wq = space_.mesh().wires()[wire_id];
-    const double d = tp.centroid().distance_to(wq.midpoint());
-    const double ref = std::max(tp.diameter(), wq.length());
-    return d < opts_.near_distance_ratio * ref;
+    return classify_tri_wire(tri_id, wire_id) == 0;
 }
 
 // ----------------------------------------------------------------------------
@@ -311,11 +334,10 @@ void GalerkinInteractionEngine::assemble_tri_tri_static(std::vector<double>& alp
             const auto& rwgs_q = space_.rwgs_on_triangle(q);
             if (rwgs_q.empty()) continue;
 
-            const bool near = triangles_are_near(p, q);
-            const auto& cache_p = (p == q) ? tri_self_cache_[p]
-                                           : (near ? tri_near_cache_[p] : tri_far_cache_[p]);
-            const auto& cache_q = (p == q) ? tri_self_cache_[q]
-                                           : (near ? tri_near_cache_[q] : tri_far_cache_[q]);
+            const int tier = classify_tri_pair(p, q);
+            const bool near = (tier == 0);
+            const auto& cache_p = (p == q) ? tri_self_cache_[p] : tri_cache_for_tier(tier, p);
+            const auto& cache_q = (p == q) ? tri_self_cache_[q] : tri_cache_for_tier(tier, q);
             const auto& tri_q = mesh.triangles()[q];
 
             double local_a[3][3] = {{0.0}};
@@ -584,8 +606,9 @@ void GalerkinInteractionEngine::assemble_tri_wire_static(std::vector<double>& al
             if (wrefs.empty()) continue;
 
             const auto& wseg = mesh.wires()[w];
-            const bool near = tri_wire_are_near(t, w);
-            const auto& ct = near ? tri_near_cache_[t] : tri_far_cache_[t];
+            const int tier = classify_tri_wire(t, w);
+            const bool near = (tier == 0);
+            const auto& ct = tri_cache_for_tier(tier, t);
             const auto& cw = near ? wire_near_cache_[w] : wire_far_cache_[w];
             const double a_w = wseg.radius();
             const double a_sq = a_w * a_w;
@@ -971,26 +994,813 @@ void GalerkinInteractionEngine::assemble_junction_junction_static(
     }
 }
 
+// ============================================================================
+// Persistent 3-Tier Triangle-Triangle Marching Accelerator (CPU SIMD + CUDA)
+// ============================================================================
+
+namespace {
+
+#if LINALG_USE_FLOAT
+constexpr Real kMarchDirectXMax = 140.0f;
+constexpr Real kMarchCutoffPad = 60.0f;
+constexpr Real kMarchSmallXTol = 1e-2f;
+constexpr Real kMarchLogUnderflow = -85.0f;
+constexpr Real kMarchRescaleBig = 1e25f;
+constexpr Real kMarchRescaleSmall = 1e-25f;
+constexpr Real kMarchRescaleLog = 57.56462732485114f;
+#else
+constexpr Real kMarchDirectXMax = 1200.0;
+constexpr Real kMarchCutoffPad = 140.0;
+constexpr Real kMarchSmallXTol = 1e-5;
+constexpr Real kMarchLogUnderflow = -745.0;
+constexpr Real kMarchRescaleBig = 1e150;
+constexpr Real kMarchRescaleSmall = 1e-150;
+constexpr Real kMarchRescaleLog = 345.38776394910684;
+#endif
+
+inline void accum_lag_pair_qmaj(
+    Real R, Real s, int i, Real weight,
+    const Real* Ex_pt, const Real* Ey_pt, const Real* Ez_pt,
+    const Real* D_q,
+    const Real* inv_k, const Real* c1_k, const Real* c2_k,
+    Real& Wx_acc, Real& Wy_acc, Real& Wz_acc, Real& S_acc) noexcept {
+    const Real c0 = static_cast<Real>(physics::kSpeedOfLight);
+    const Real four_pi = static_cast<Real>(physics::kFourPi);
+    const Real x = (s / c0) * R;
+    Real wx = Real{0}, wy = Real{0}, wz = Real{0}, sc = Real{0};
+
+    if (x < kMarchSmallXTol) {
+        const Real c = -s / (four_pi * c0);
+        Real r0 = std::exp(Real{-0.5} * x);
+        {
+            const Real g1 = c * r0;
+            const int j = i - 1;
+            wx += g1 * Ex_pt[j];
+            wy += g1 * Ey_pt[j];
+            wz += g1 * Ez_pt[j];
+            sc += g1 * D_q[j];
+        }
+        if (i >= 2) {
+            Real r1 = (Real{2} - x) * r0;
+            const Real g2 = c * (Real{0.5} * r1);
+            const int j2 = i - 2;
+            wx += g2 * Ex_pt[j2];
+            wy += g2 * Ey_pt[j2];
+            wz += g2 * Ez_pt[j2];
+            sc += g2 * D_q[j2];
+            for (int k = 3; k <= i; ++k) {
+                const Real r2 = (Real{2} - x * inv_k[k - 1]) * r1 - r0;
+                const Real gk = c * (r2 * inv_k[k]);
+                const int jj = i - k;
+                wx += gk * Ex_pt[jj];
+                wy += gk * Ey_pt[jj];
+                wz += gk * Ez_pt[jj];
+                sc += gk * D_q[jj];
+                r0 = r1;
+                r1 = r2;
+            }
+        }
+    } else if (x <= Real{4} * static_cast<Real>(i) + kMarchCutoffPad) {
+        const Real inv_4piR = Real{1} / (four_pi * R);
+        if (x <= kMarchDirectXMax) {
+            Real p0 = std::exp(Real{-0.5} * x);
+            Real p1 = (Real{1} - x) * p0;
+            {
+                const Real g1 = (p1 - p0) * inv_4piR;
+                const int j = i - 1;
+                wx += g1 * Ex_pt[j];
+                wy += g1 * Ey_pt[j];
+                wz += g1 * Ez_pt[j];
+                sc += g1 * D_q[j];
+            }
+            for (int k = 2; k <= i; ++k) {
+                const Real p2 = (c1_k[k] - x * inv_k[k]) * p1 - c2_k[k] * p0;
+                const Real gk = (p2 - p1) * inv_4piR;
+                const int jj = i - k;
+                wx += gk * Ex_pt[jj];
+                wy += gk * Ey_pt[jj];
+                wz += gk * Ez_pt[jj];
+                sc += gk * D_q[jj];
+                p0 = p1;
+                p1 = p2;
+            }
+        } else {
+            Real log_scale = Real{-0.5} * x;
+            Real p0 = Real{1};
+            Real p1 = Real{1} - x;
+            Real phi_prev = (log_scale > kMarchLogUnderflow) ? p0 * std::exp(log_scale) : Real{0};
+            Real phi_curr = (log_scale > kMarchLogUnderflow) ? p1 * std::exp(log_scale) : Real{0};
+            {
+                const Real g1 = (phi_curr - phi_prev) * inv_4piR;
+                const int j = i - 1;
+                wx += g1 * Ex_pt[j];
+                wy += g1 * Ey_pt[j];
+                wz += g1 * Ez_pt[j];
+                sc += g1 * D_q[j];
+            }
+            for (int k = 2; k <= i; ++k) {
+                Real p2 = (c1_k[k] - x * inv_k[k]) * p1 - c2_k[k] * p0;
+                const Real mag = std::abs(p2);
+                if (mag > kMarchRescaleBig) {
+                    p1 *= kMarchRescaleSmall;
+                    p2 *= kMarchRescaleSmall;
+                    log_scale += kMarchRescaleLog;
+                } else if (mag > Real{0} && mag < kMarchRescaleSmall) {
+                    p1 *= kMarchRescaleBig;
+                    p2 *= kMarchRescaleBig;
+                    log_scale -= kMarchRescaleLog;
+                }
+                const Real phi_next =
+                    (log_scale > kMarchLogUnderflow) ? p2 * std::exp(log_scale) : Real{0};
+                const Real gk = (phi_next - phi_curr) * inv_4piR;
+                const int jj = i - k;
+                wx += gk * Ex_pt[jj];
+                wy += gk * Ey_pt[jj];
+                wz += gk * Ez_pt[jj];
+                sc += gk * D_q[jj];
+                p0 = p1;
+                p1 = p2;
+                phi_prev = phi_curr;
+                phi_curr = phi_next;
+            }
+        }
+    }
+
+    Wx_acc += weight * wx;
+    Wy_acc += weight * wy;
+    Wz_acc += weight * wz;
+    S_acc += weight * sc;
+}
+
+inline void accum_lag_8obs_1src(
+    int i,
+    const Real x_arr[8], const Real inv4piR_w[8],
+    const Real* Ex_pt, const Real* Ey_pt, const Real* Ez_pt,
+    const Real* D_q,
+    const Real* inv_k, const Real* c1_k, const Real* c2_k,
+    Real wx[8], Real wy[8], Real wz[8], Real sc[8]) noexcept {
+    Real p0[8], p1[8];
+    {
+        const int j = i - 1;
+        const Real e0x = Ex_pt[j], e0y = Ey_pt[j], e0z = Ez_pt[j], d0 = D_q[j];
+        for (int l = 0; l < 8; ++l) {
+            const Real xl = x_arr[l];
+            const Real e0 = std::exp(Real{-0.5} * xl);
+            const Real e1 = (Real{1} - xl) * e0;
+            const Real g1 = (e1 - e0) * inv4piR_w[l];
+            p0[l] = e0;
+            p1[l] = e1;
+            wx[l] += g1 * e0x;
+            wy[l] += g1 * e0y;
+            wz[l] += g1 * e0z;
+            sc[l] += g1 * d0;
+        }
+    }
+
+    for (int k = 2; k <= i; ++k) {
+        const Real a1 = c1_k[k];
+        const Real a2 = c2_k[k];
+        const Real ik = inv_k[k];
+        const int j = i - k;
+        const Real exj = Ex_pt[j];
+        const Real eyj = Ey_pt[j];
+        const Real ezj = Ez_pt[j];
+        const Real dj = D_q[j];
+
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+        for (int l = 0; l < 8; ++l) {
+            const Real p2 = (a1 - x_arr[l] * ik) * p1[l] - a2 * p0[l];
+            const Real gk = (p2 - p1[l]) * inv4piR_w[l];
+            wx[l] += gk * exj;
+            wy[l] += gk * eyj;
+            wz[l] += gk * ezj;
+            sc[l] += gk * dj;
+            p0[l] = p1[l];
+            p1[l] = p2;
+        }
+    }
+}
+
+}  // namespace
+
+GalerkinInteractionEngine::TriangleMarchState::TriangleMarchState(
+    const GalerkinInteractionEngine& engine,
+    std::size_t max_degree,
+    bool use_cuda)
+    : engine_(engine),
+      num_tris_(engine.space_.mesh().num_triangles()),
+      max_degree_(max_degree),
+      deg_count_(max_degree + 1),
+      scale_s_(static_cast<Real>(engine.temporal_.scale_s())),
+      far_ratio_(static_cast<Real>(
+          std::max(engine.opts_.mid_distance_ratio, engine.opts_.near_distance_ratio))) {
+    if (num_tris_ == 0 || engine.space_.num_rwg() == 0) {
+        return;
+    }
+
+    const auto& mesh = engine_.space_.mesh();
+    tri_cx_.resize(num_tris_);
+    tri_cy_.resize(num_tris_);
+    tri_cz_.resize(num_tris_);
+    tri_h_.resize(num_tris_);
+    tri_has_rwg_.resize(num_tris_);
+    for (std::size_t t = 0; t < num_tris_; ++t) {
+        const auto& tri = mesh.triangles()[t];
+        tri_cx_[t] = static_cast<Real>(tri.centroid().x);
+        tri_cy_[t] = static_cast<Real>(tri.centroid().y);
+        tri_cz_[t] = static_cast<Real>(tri.centroid().z);
+        tri_h_[t] = static_cast<Real>(tri.diameter());
+        tri_has_rwg_[t] = engine_.space_.rwgs_on_triangle(t).empty() ? 0u : 1u;
+    }
+
+    const std::array<const std::vector<TriQuadCache>*, 3> caches = {
+        &engine_.tri_near_cache_, &engine_.tri_mid_cache_, &engine_.tri_far_cache_};
+    for (int tier = 0; tier < 3; ++tier) {
+        const auto& tc = *caches[tier];
+        const int nq = static_cast<int>(tc[0].pts.size());
+        n_pts_[tier] = nq;
+        q_total_[tier] = num_tris_ * static_cast<std::size_t>(nq);
+        pos_x_[tier].resize(q_total_[tier]);
+        pos_y_[tier].resize(q_total_[tier]);
+        pos_z_[tier].resize(q_total_[tier]);
+        aw_[tier].resize(q_total_[tier]);
+        for (std::size_t t = 0; t < num_tris_; ++t) {
+            const std::size_t base = t * static_cast<std::size_t>(nq);
+            for (int q = 0; q < nq; ++q) {
+                const std::size_t idx = base + static_cast<std::size_t>(q);
+                pos_x_[tier][idx] = static_cast<Real>(tc[t].pts[q].x);
+                pos_y_[tier][idx] = static_cast<Real>(tc[t].pts[q].y);
+                pos_z_[tier][idx] = static_cast<Real>(tc[t].pts[q].z);
+                aw_[tier][idx] = static_cast<Real>(tc[t].w_area[q]);
+            }
+        }
+        ex_[tier].assign(q_total_[tier] * deg_count_, Real{0});
+        ey_[tier].assign(q_total_[tier] * deg_count_, Real{0});
+        ez_[tier].assign(q_total_[tier] * deg_count_, Real{0});
+    }
+    d_tri_.assign(num_tris_ * deg_count_, Real{0});
+
+    far_wx_.assign(q_total_[2], Real{0});
+    far_wy_.assign(q_total_[2], Real{0});
+    far_wz_.assign(q_total_[2], Real{0});
+    far_s_.assign(q_total_[2], Real{0});
+
+    // Build CSR neighbor lists for Tier 0 (near) and Tier 1 (mid).
+    near_ptr_.assign(num_tris_ + 1, 0u);
+    mid_ptr_.assign(num_tris_ + 1, 0u);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (num_tris_ >= 16)
+#endif
+    for (std::size_t p = 0; p < num_tris_; ++p) {
+        if (!tri_has_rwg_[p]) continue;
+        std::uint32_t cn = 0, cm = 0;
+        for (std::size_t q = 0; q < num_tris_; ++q) {
+            if (!tri_has_rwg_[q]) continue;
+            const int tier = engine_.classify_tri_pair(p, q);
+            if (tier == 0) ++cn;
+            else if (tier == 1) ++cm;
+        }
+        near_ptr_[p + 1] = cn;
+        mid_ptr_[p + 1] = cm;
+    }
+    for (std::size_t p = 0; p < num_tris_; ++p) {
+        near_ptr_[p + 1] += near_ptr_[p];
+        mid_ptr_[p + 1] += mid_ptr_[p];
+    }
+    near_idx_.resize(near_ptr_[num_tris_]);
+    mid_idx_.resize(mid_ptr_[num_tris_]);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (num_tris_ >= 16)
+#endif
+    for (std::size_t p = 0; p < num_tris_; ++p) {
+        if (!tri_has_rwg_[p]) continue;
+        std::uint32_t kn = near_ptr_[p];
+        std::uint32_t km = mid_ptr_[p];
+        for (std::size_t q = 0; q < num_tris_; ++q) {
+            if (!tri_has_rwg_[q]) continue;
+            const int tier = engine_.classify_tri_pair(p, q);
+            if (tier == 0) near_idx_[kn++] = static_cast<std::uint32_t>(q);
+            else if (tier == 1) mid_idx_[km++] = static_cast<std::uint32_t>(q);
+        }
+    }
+
+    // Precompute division-free Laguerre recurrence coefficients.
+    inv_k_.assign(deg_count_, Real{0});
+    c1_k_.assign(deg_count_, Real{0});
+    c2_k_.assign(deg_count_, Real{0});
+    for (std::size_t k = 1; k <= max_degree_; ++k) {
+        const double dk = static_cast<double>(k);
+        inv_k_[k] = static_cast<Real>(1.0 / dk);
+        c1_k_[k] = static_cast<Real>((2.0 * dk - 1.0) / dk);
+        c2_k_[k] = static_cast<Real>((dk - 1.0) / dk);
+    }
+
+#ifdef LINALG_HAVE_CUDA
+    if (use_cuda && max_degree_ > 0) {
+        try {
+            CudaTriangleMarcher::InitData init;
+            init.num_tris = num_tris_;
+            init.max_degree = max_degree_;
+            init.scale_s = scale_s_;
+            init.far_ratio = far_ratio_;
+            init.n_pts = n_pts_;
+            for (int t = 0; t < 3; ++t) {
+                init.pos_x[t] = pos_x_[t].data();
+                init.pos_y[t] = pos_y_[t].data();
+                init.pos_z[t] = pos_z_[t].data();
+                init.aw[t] = aw_[t].data();
+            }
+            init.tri_cx = tri_cx_.data();
+            init.tri_cy = tri_cy_.data();
+            init.tri_cz = tri_cz_.data();
+            init.tri_h = tri_h_.data();
+            init.tri_has_rwg = tri_has_rwg_.data();
+            init.near_ptr = near_ptr_.data();
+            init.near_idx = near_idx_.empty() ? nullptr : near_idx_.data();
+            init.nnz_near = near_idx_.size();
+            init.mid_ptr = mid_ptr_.data();
+            init.mid_idx = mid_idx_.empty() ? nullptr : mid_idx_.data();
+            init.nnz_mid = mid_idx_.size();
+
+            cuda_marcher_ = std::make_unique<CudaTriangleMarcher>(init);
+            slice_d_.assign(num_tris_, Real{0});
+            for (int t = 0; t < 3; ++t) {
+                slice_ex_[t].assign(q_total_[t], Real{0});
+                slice_ey_[t].assign(q_total_[t], Real{0});
+                slice_ez_[t].assign(q_total_[t], Real{0});
+                gpu_wx_[t].assign(q_total_[t], Real{0});
+                gpu_wy_[t].assign(q_total_[t], Real{0});
+                gpu_wz_[t].assign(q_total_[t], Real{0});
+                gpu_s_[t].assign(q_total_[t], Real{0});
+            }
+        } catch (...) {
+            cuda_marcher_.reset();
+        }
+    }
+#else
+    (void)use_cuda;
+#endif
+}
+
+GalerkinInteractionEngine::TriangleMarchState::~TriangleMarchState() = default;
+
+void GalerkinInteractionEngine::TriangleMarchState::push_degree(
+    std::size_t deg_j,
+    const std::vector<double>& e_cur,
+    const std::vector<double>& d_cur) {
+    if (num_tris_ == 0 || engine_.space_.num_rwg() == 0) return;
+
+    const std::array<const std::vector<TriQuadCache>*, 3> caches = {
+        &engine_.tri_near_cache_, &engine_.tri_mid_cache_, &engine_.tri_far_cache_};
+#ifdef LINALG_HAVE_CUDA
+    const bool push_gpu = (cuda_marcher_ != nullptr && deg_j < max_degree_);
+#endif
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (num_tris_ >= 16)
+#endif
+    for (std::size_t t = 0; t < num_tris_; ++t) {
+        const auto& rwgs = engine_.space_.rwgs_on_triangle(t);
+        if (rwgs.empty()) continue;
+
+        double dt = 0.0;
+        for (const auto& ref : rwgs) {
+            dt += d_cur[ref.basis_id] * engine_.space_.as_rwg(ref.basis_id).divergence(ref.is_plus);
+        }
+        const Real dt_r = static_cast<Real>(dt);
+        d_tri_[t * deg_count_ + deg_j] = dt_r;
+#ifdef LINALG_HAVE_CUDA
+        if (push_gpu) {
+            slice_d_[t] = dt_r;
+        }
+#endif
+
+        for (int tier = 0; tier < 3; ++tier) {
+            const auto& pts = (*caches[tier])[t].pts;
+            const int nq = n_pts_[tier];
+            const std::size_t base = t * static_cast<std::size_t>(nq);
+            for (int q = 0; q < nq; ++q) {
+                Vec3 et(0.0, 0.0, 0.0);
+                for (const auto& ref : rwgs) {
+                    et += engine_.space_.as_rwg(ref.basis_id).eval(pts[q], ref.is_plus) *
+                          e_cur[ref.basis_id];
+                }
+                const std::size_t pt = base + static_cast<std::size_t>(q);
+                const std::size_t off = pt * deg_count_ + deg_j;
+                const Real ex_r = static_cast<Real>(et.x);
+                const Real ey_r = static_cast<Real>(et.y);
+                const Real ez_r = static_cast<Real>(et.z);
+                ex_[tier][off] = ex_r;
+                ey_[tier][off] = ey_r;
+                ez_[tier][off] = ez_r;
+#ifdef LINALG_HAVE_CUDA
+                if (push_gpu) {
+                    slice_ex_[tier][pt] = ex_r;
+                    slice_ey_[tier][pt] = ey_r;
+                    slice_ez_[tier][pt] = ez_r;
+                }
+#endif
+            }
+        }
+    }
+
+#ifdef LINALG_HAVE_CUDA
+    if (push_gpu) {
+        const std::array<const Real*, 3> cx = {
+            slice_ex_[0].data(), slice_ex_[1].data(), slice_ex_[2].data()};
+        const std::array<const Real*, 3> cy = {
+            slice_ey_[0].data(), slice_ey_[1].data(), slice_ey_[2].data()};
+        const std::array<const Real*, 3> cz = {
+            slice_ez_[0].data(), slice_ez_[1].data(), slice_ez_[2].data()};
+        cuda_marcher_->push_degree(deg_j, cx, cy, cz, slice_d_.data());
+    }
+#endif
+}
+
+void GalerkinInteractionEngine::TriangleMarchState::accumulate_degree(
+    std::size_t deg_i,
+    std::vector<double>& hist_a_out,
+    std::vector<double>& hist_b_out) const {
+    if (deg_i == 0 || num_tris_ == 0 || engine_.space_.num_rwg() == 0) return;
+
+    const int i = static_cast<int>(deg_i);
+    const std::array<const std::vector<TriQuadCache>*, 3> caches = {
+        &engine_.tri_near_cache_, &engine_.tri_mid_cache_, &engine_.tri_far_cache_};
+
+    bool used_cuda = false;
+#ifdef LINALG_HAVE_CUDA
+    if (cuda_marcher_) {
+        std::array<Real*, 3> owx = {gpu_wx_[0].data(), gpu_wx_[1].data(), gpu_wx_[2].data()};
+        std::array<Real*, 3> owy = {gpu_wy_[0].data(), gpu_wy_[1].data(), gpu_wy_[2].data()};
+        std::array<Real*, 3> owz = {gpu_wz_[0].data(), gpu_wz_[1].data(), gpu_wz_[2].data()};
+        std::array<Real*, 3> os = {gpu_s_[0].data(), gpu_s_[1].data(), gpu_s_[2].data()};
+        cuda_marcher_->eval_degree(deg_i, owx, owy, owz, os);
+        used_cuda = true;
+    }
+#endif
+
+    if (!used_cuda) {
+        // Tier 2 (far) CPU pass: 8-obs x 1-src zero-gather broadcast SIMD.
+        const int tier = 2;
+        const int nq = n_pts_[tier];
+        const std::size_t n_obs_tot = q_total_[tier];
+        const std::size_t n_blocks = (n_obs_tot + 7u) / 8u;
+        const Real s_over_c = scale_s_ / static_cast<Real>(physics::kSpeedOfLight);
+        const Real x_cutoff = Real{4} * static_cast<Real>(i) + kMarchCutoffPad;
+        const Real inv_4pi = static_cast<Real>(physics::kInvFourPi);
+        const Real* px = pos_x_[tier].data();
+        const Real* py = pos_y_[tier].data();
+        const Real* pz = pos_z_[tier].data();
+        const Real* paw = aw_[tier].data();
+        const Real* ex_t = ex_[tier].data();
+        const Real* ey_t = ey_[tier].data();
+        const Real* ez_t = ez_[tier].data();
+        const Real* d_t = d_tri_.data();
+        const Real* invk = inv_k_.data();
+        const Real* c1k = c1_k_.data();
+        const Real* c2k = c2_k_.data();
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) if (n_blocks >= 8)
+#endif
+        for (std::size_t blk = 0; blk < n_blocks; ++blk) {
+            const std::size_t obs0 = blk * 8u;
+            std::size_t p_lane[8];
+            std::uint8_t v_lane[8];
+            Real ox[8], oy[8], oz[8];
+            bool any_valid = false;
+            for (int l = 0; l < 8; ++l) {
+                const std::size_t idx = obs0 + static_cast<std::size_t>(l);
+                if (idx < n_obs_tot) {
+                    const std::size_t p = idx / static_cast<std::size_t>(nq);
+                    p_lane[l] = p;
+                    v_lane[l] = tri_has_rwg_[p];
+                    ox[l] = px[idx];
+                    oy[l] = py[idx];
+                    oz[l] = pz[idx];
+                    if (v_lane[l]) any_valid = true;
+                } else {
+                    p_lane[l] = 0;
+                    v_lane[l] = 0;
+                    ox[l] = oy[l] = oz[l] = Real{0};
+                }
+            }
+            if (!any_valid) {
+                for (int l = 0; l < 8 && obs0 + static_cast<std::size_t>(l) < n_obs_tot; ++l) {
+                    const std::size_t idx = obs0 + static_cast<std::size_t>(l);
+                    far_wx_[idx] = Real{0};
+                    far_wy_[idx] = Real{0};
+                    far_wz_[idx] = Real{0};
+                    far_s_[idx] = Real{0};
+                }
+                continue;
+            }
+
+            std::size_t uniq_p[8];
+            int lane_u[8];
+            int n_uniq = 0;
+            for (int l = 0; l < 8; ++l) {
+                if (!v_lane[l]) {
+                    lane_u[l] = -1;
+                    continue;
+                }
+                int found = -1;
+                for (int u = 0; u < n_uniq; ++u) {
+                    if (uniq_p[u] == p_lane[l]) {
+                        found = u;
+                        break;
+                    }
+                }
+                if (found < 0) {
+                    found = n_uniq;
+                    uniq_p[n_uniq++] = p_lane[l];
+                }
+                lane_u[l] = found;
+            }
+            Real ucx[8], ucy[8], ucz[8], uh[8];
+            for (int u = 0; u < n_uniq; ++u) {
+                const std::size_t p = uniq_p[u];
+                ucx[u] = tri_cx_[p];
+                ucy[u] = tri_cy_[p];
+                ucz[u] = tri_cz_[p];
+                uh[u] = tri_h_[p];
+            }
+
+            Real wx[8] = {0}, wy[8] = {0}, wz[8] = {0}, sc[8] = {0};
+
+            for (std::size_t q = 0; q < num_tris_; ++q) {
+                if (!tri_has_rwg_[q]) continue;
+                const Real qcx = tri_cx_[q], qcy = tri_cy_[q], qcz = tri_cz_[q], qh = tri_h_[q];
+                std::uint8_t u_far[8];
+                int any_far = 0;
+                for (int u = 0; u < n_uniq; ++u) {
+                    if (uniq_p[u] == q) {
+                        u_far[u] = 0;
+                        continue;
+                    }
+                    const Real dcx = ucx[u] - qcx;
+                    const Real dcy = ucy[u] - qcy;
+                    const Real dcz = ucz[u] - qcz;
+                    const Real dist_c = std::sqrt(dcx * dcx + dcy * dcy + dcz * dcz);
+                    const Real hmax = (uh[u] > qh) ? uh[u] : qh;
+                    u_far[u] = (dist_c >= far_ratio_ * hmax) ? 1u : 0u;
+                    any_far |= u_far[u];
+                }
+                if (!any_far) continue;
+
+                const Real* Dq = d_t + q * deg_count_;
+                const std::size_t q_base = q * static_cast<std::size_t>(nq);
+                for (int b_pt = 0; b_pt < nq; ++b_pt) {
+                    const std::size_t qb = q_base + static_cast<std::size_t>(b_pt);
+                    const Real sx = px[qb], sy = py[qb], sz = pz[qb], sw = paw[qb];
+                    const Real* Exq = ex_t + qb * deg_count_;
+                    const Real* Eyq = ey_t + qb * deg_count_;
+                    const Real* Ezq = ez_t + qb * deg_count_;
+
+                    Real x_arr[8], inv_w[8];
+                    bool active_simd = false;
+                    for (int l = 0; l < 8; ++l) {
+                        const int u = lane_u[l];
+                        if (u < 0 || !u_far[u]) {
+                            x_arr[l] = Real{1};
+                            inv_w[l] = Real{0};
+                            continue;
+                        }
+                        const Real dx = ox[l] - sx;
+                        const Real dy = oy[l] - sy;
+                        const Real dz = oz[l] - sz;
+                        const Real R = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        const Real x = s_over_c * R;
+                        if (x >= kMarchSmallXTol && x <= kMarchDirectXMax && x <= x_cutoff) {
+                            x_arr[l] = x;
+                            inv_w[l] = (inv_4pi / R) * sw;
+                            active_simd = true;
+                        } else {
+                            x_arr[l] = Real{1};
+                            inv_w[l] = Real{0};
+                            if (x <= x_cutoff) {
+                                accum_lag_pair_qmaj(R, scale_s_, i, sw, Exq, Eyq, Ezq, Dq,
+                                                    invk, c1k, c2k, wx[l], wy[l], wz[l], sc[l]);
+                            }
+                        }
+                    }
+                    if (active_simd) {
+                        accum_lag_8obs_1src(i, x_arr, inv_w, Exq, Eyq, Ezq, Dq,
+                                            invk, c1k, c2k, wx, wy, wz, sc);
+                    }
+                }
+            }
+
+            for (int l = 0; l < 8 && obs0 + static_cast<std::size_t>(l) < n_obs_tot; ++l) {
+                const std::size_t idx = obs0 + static_cast<std::size_t>(l);
+                far_wx_[idx] = wx[l];
+                far_wy_[idx] = wy[l];
+                far_wz_[idx] = wz[l];
+                far_s_[idx] = sc[l];
+            }
+        }
+    }
+
+    // Per-triangle RWG testing + CPU Tier 0 (near) & Tier 1 (mid) CSR 8-obs SIMD.
+    const Real s_over_c = scale_s_ / static_cast<Real>(physics::kSpeedOfLight);
+    const Real x_cutoff = Real{4} * static_cast<Real>(i) + kMarchCutoffPad;
+    const Real inv_4pi = static_cast<Real>(physics::kInvFourPi);
+    const Real* d_t = d_tri_.data();
+    const Real* invk = inv_k_.data();
+    const Real* c1k = c1_k_.data();
+    const Real* c2k = c2_k_.data();
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) if (num_tris_ >= 8)
+#endif
+    for (std::size_t p = 0; p < num_tris_; ++p) {
+        const auto& rwgs_p = engine_.space_.rwgs_on_triangle(p);
+        if (rwgs_p.empty()) continue;
+
+        double loc_a[3] = {0.0, 0.0, 0.0};
+        double loc_b[3] = {0.0, 0.0, 0.0};
+
+        if (used_cuda) {
+#ifdef LINALG_HAVE_CUDA
+            for (int tier = 0; tier < 3; ++tier) {
+                const auto& cp = (*caches[tier])[p];
+                const int nq = n_pts_[tier];
+                const std::size_t base = p * static_cast<std::size_t>(nq);
+                for (int a = 0; a < nq; ++a) {
+                    const std::size_t obs = base + static_cast<std::size_t>(a);
+                    const Vec3 Wa(static_cast<double>(gpu_wx_[tier][obs]),
+                                  static_cast<double>(gpu_wy_[tier][obs]),
+                                  static_cast<double>(gpu_wz_[tier][obs]));
+                    const double Sa = static_cast<double>(gpu_s_[tier][obs]);
+                    const Vec3& r_obs = cp.pts[a];
+                    const double wp = cp.w_area[a];
+                    for (std::size_t ip = 0; ip < rwgs_p.size(); ++ip) {
+                        const auto& rp = engine_.space_.as_rwg(rwgs_p[ip].basis_id);
+                        loc_a[ip] += wp * dot(rp.eval(r_obs, rwgs_p[ip].is_plus), Wa);
+                        loc_b[ip] += wp * rp.divergence(rwgs_p[ip].is_plus) * Sa;
+                    }
+                }
+            }
+#endif
+        } else {
+            // Test precomputed Tier 2 (far) potentials.
+            {
+                const auto& cp = (*caches[2])[p];
+                const int nq = n_pts_[2];
+                const std::size_t base = p * static_cast<std::size_t>(nq);
+                for (int a = 0; a < nq; ++a) {
+                    const std::size_t obs = base + static_cast<std::size_t>(a);
+                    const Vec3 Wa(static_cast<double>(far_wx_[obs]),
+                                  static_cast<double>(far_wy_[obs]),
+                                  static_cast<double>(far_wz_[obs]));
+                    const double Sa = static_cast<double>(far_s_[obs]);
+                    const Vec3& r_obs = cp.pts[a];
+                    const double wp = cp.w_area[a];
+                    for (std::size_t ip = 0; ip < rwgs_p.size(); ++ip) {
+                        const auto& rp = engine_.space_.as_rwg(rwgs_p[ip].basis_id);
+                        loc_a[ip] += wp * dot(rp.eval(r_obs, rwgs_p[ip].is_plus), Wa);
+                        loc_b[ip] += wp * rp.divergence(rwgs_p[ip].is_plus) * Sa;
+                    }
+                }
+            }
+
+            // Tier 0 (near) and Tier 1 (mid) via CSR + 8-obs broadcast SIMD.
+            for (int tier = 0; tier < 2; ++tier) {
+                const auto& rptr = (tier == 0) ? near_ptr_ : mid_ptr_;
+                const auto& cidx = (tier == 0) ? near_idx_ : mid_idx_;
+                const std::uint32_t e_start = rptr[p];
+                const std::uint32_t e_end = rptr[p + 1];
+                if (e_start == e_end) continue;
+
+                const auto& cp = (*caches[tier])[p];
+                const int nq = n_pts_[tier];
+                const Real* px = pos_x_[tier].data();
+                const Real* py = pos_y_[tier].data();
+                const Real* pz = pos_z_[tier].data();
+                const Real* paw = aw_[tier].data();
+                const Real* ex_t = ex_[tier].data();
+                const Real* ey_t = ey_[tier].data();
+                const Real* ez_t = ez_[tier].data();
+                const std::size_t p_base = p * static_cast<std::size_t>(nq);
+
+                for (int a0 = 0; a0 < nq; a0 += 8) {
+                    const int n_lanes = (a0 + 8 <= nq) ? 8 : (nq - a0);
+                    Real ox[8], oy[8], oz[8];
+                    for (int l = 0; l < 8; ++l) {
+                        const std::size_t pidx = p_base + static_cast<std::size_t>(a0 + (l < n_lanes ? l : 0));
+                        ox[l] = px[pidx];
+                        oy[l] = py[pidx];
+                        oz[l] = pz[pidx];
+                    }
+                    Real wx[8] = {0}, wy[8] = {0}, wz[8] = {0}, sc[8] = {0};
+
+                    for (std::uint32_t ei = e_start; ei < e_end; ++ei) {
+                        const std::size_t q = static_cast<std::size_t>(cidx[ei]);
+                        const Real* Dq = d_t + q * deg_count_;
+                        const std::size_t q_base = q * static_cast<std::size_t>(nq);
+                        for (int b_pt = 0; b_pt < nq; ++b_pt) {
+                            const std::size_t qb = q_base + static_cast<std::size_t>(b_pt);
+                            const Real sx = px[qb], sy = py[qb], sz = pz[qb], sw = paw[qb];
+                            const Real* Exq = ex_t + qb * deg_count_;
+                            const Real* Eyq = ey_t + qb * deg_count_;
+                            const Real* Ezq = ez_t + qb * deg_count_;
+
+                            Real x_arr[8], inv_w[8];
+                            bool active_simd = false;
+                            for (int l = 0; l < 8; ++l) {
+                                if (l >= n_lanes) {
+                                    x_arr[l] = Real{1};
+                                    inv_w[l] = Real{0};
+                                    continue;
+                                }
+                                const Real dx = ox[l] - sx;
+                                const Real dy = oy[l] - sy;
+                                const Real dz = oz[l] - sz;
+                                const Real R = std::sqrt(dx * dx + dy * dy + dz * dz);
+                                const Real x = s_over_c * R;
+                                if (x >= kMarchSmallXTol && x <= kMarchDirectXMax && x <= x_cutoff) {
+                                    x_arr[l] = x;
+                                    inv_w[l] = (inv_4pi / R) * sw;
+                                    active_simd = true;
+                                } else {
+                                    x_arr[l] = Real{1};
+                                    inv_w[l] = Real{0};
+                                    if (x <= x_cutoff) {
+                                        accum_lag_pair_qmaj(R, scale_s_, i, sw, Exq, Eyq, Ezq, Dq,
+                                                            invk, c1k, c2k, wx[l], wy[l], wz[l],
+                                                            sc[l]);
+                                    }
+                                }
+                            }
+                            if (active_simd) {
+                                accum_lag_8obs_1src(i, x_arr, inv_w, Exq, Eyq, Ezq, Dq,
+                                                    invk, c1k, c2k, wx, wy, wz, sc);
+                            }
+                        }
+                    }
+
+                    for (int l = 0; l < n_lanes; ++l) {
+                        const int a = a0 + l;
+                        const Vec3 Wa(static_cast<double>(wx[l]),
+                                      static_cast<double>(wy[l]),
+                                      static_cast<double>(wz[l]));
+                        const double Sa = static_cast<double>(sc[l]);
+                        const Vec3& r_obs = cp.pts[a];
+                        const double wp = cp.w_area[a];
+                        for (std::size_t ip = 0; ip < rwgs_p.size(); ++ip) {
+                            const auto& rp = engine_.space_.as_rwg(rwgs_p[ip].basis_id);
+                            loc_a[ip] += wp * dot(rp.eval(r_obs, rwgs_p[ip].is_plus), Wa);
+                            loc_b[ip] += wp * rp.divergence(rwgs_p[ip].is_plus) * Sa;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (std::size_t ip = 0; ip < rwgs_p.size(); ++ip) {
+            const std::size_t m = rwgs_p[ip].basis_id;
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+            hist_a_out[m] += loc_a[ip];
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+            hist_b_out[m] += loc_b[ip];
+        }
+    }
+}
+
+std::unique_ptr<GalerkinInteractionEngine::TriangleMarchState>
+GalerkinInteractionEngine::create_triangle_march_state(std::size_t max_degree,
+                                                       bool use_cuda) const {
+    if (space_.mesh().num_triangles() == 0 || space_.num_rwg() == 0 ||
+        opts_.tri_self_points != opts_.tri_near_points) {
+        return nullptr;
+    }
+    return std::make_unique<TriangleMarchState>(*this, max_degree, use_cuda);
+}
+
 // ----------------------------------------------------------------------------
 // Fused retarded Green's history evaluation at degree i [Mei 2011 Eqs. 14-17;
 // Dissertation Eqs. 3.19-3.24]
 // ----------------------------------------------------------------------------
 
-void GalerkinInteractionEngine::evaluate_fused_history(std::size_t degree_i,
-                                                       const std::vector<double>& e_hist,
-                                                       const std::vector<double>& d_hist,
-                                                       std::size_t hist_stride,
-                                                       std::vector<double>& hist_a_out,
-                                                       std::vector<double>& hist_b_out) const {
-    const std::size_t n = space_.size();
-    hist_a_out.assign(n, 0.0);
-    hist_b_out.assign(n, 0.0);
+void GalerkinInteractionEngine::accumulate_non_tri_history(std::size_t degree_i,
+                                                           const std::vector<double>& e_hist,
+                                                           const std::vector<double>& d_hist,
+                                                           std::size_t hist_stride,
+                                                           std::vector<double>& hist_a_out,
+                                                           std::vector<double>& hist_b_out) const {
     if (degree_i == 0) return;
 
     const auto& mesh = space_.mesh();
     const std::size_t nt = mesh.num_triangles();
     const std::size_t nw = mesh.num_wires();
     const auto& jids = space_.junction_ids();
+    if (nw == 0 && jids.empty()) return;
 
     auto contract_basis_history = [&](std::size_t basis_n,
                                       const std::vector<double>& g_lags,
@@ -1000,7 +1810,6 @@ void GalerkinInteractionEngine::evaluate_fused_history(std::size_t degree_i,
         const double* d_row = &d_hist[basis_n * hist_stride];
         double se = 0.0;
         double sd = 0.0;
-        // lag k = i - j runs from 1 .. i, so g_lags[k - 1] multiplies history entry j = i - k.
         for (std::size_t j = 0; j < degree_i; ++j) {
             const double gk = g_lags[degree_i - 1 - j];
             se += e_row[j] * gk;
@@ -1023,84 +1832,9 @@ void GalerkinInteractionEngine::evaluate_fused_history(std::size_t degree_i,
         }
     };
 
-    // 1. Triangle x Triangle (RWG <-> RWG), parallelized over test triangles p.
-    if (nt > 0) {
-#ifdef _OPENMP
-#pragma omp parallel
-#endif
-        {
-            std::vector<double> g_lags(degree_i);
-            std::vector<double> local_a(n, 0.0);
-            std::vector<double> local_b(n, 0.0);
-
-#ifdef _OPENMP
-#pragma omp for schedule(dynamic, 4)
-#endif
-            for (std::size_t p = 0; p < nt; ++p) {
-                const auto& rwgs_p = space_.rwgs_on_triangle(p);
-                if (rwgs_p.empty()) continue;
-
-                for (std::size_t q = 0; q < nt; ++q) {
-                    const auto& rwgs_q = space_.rwgs_on_triangle(q);
-                    if (rwgs_q.empty()) continue;
-
-                    const bool near = triangles_are_near(p, q);
-                    const auto& cp = (p == q) ? tri_self_cache_[p]
-                                              : (near ? tri_near_cache_[p] : tri_far_cache_[p]);
-                    const auto& cq = (p == q) ? tri_self_cache_[q]
-                                              : (near ? tri_near_cache_[q] : tri_far_cache_[q]);
-
-                    for (std::size_t a = 0; a < cp.pts.size(); ++a) {
-                        const Vec3& r_obs = cp.pts[a];
-                        const double wp = cp.w_area[a];
-                        Vec3 fm[3];
-                        double dm[3];
-                        for (std::size_t ip = 0; ip < rwgs_p.size(); ++ip) {
-                            const auto& rp = space_.as_rwg(rwgs_p[ip].basis_id);
-                            fm[ip] = rp.eval(r_obs, rwgs_p[ip].is_plus);
-                            dm[ip] = rp.divergence(rwgs_p[ip].is_plus);
-                        }
-
-                        Vec3 src_vec_sum(0.0, 0.0, 0.0);
-                        double src_div_sum = 0.0;
-                        for (std::size_t b = 0; b < cq.pts.size(); ++b) {
-                            const Vec3& r_src = cq.pts[b];
-                            const double wq = cq.w_area[b];
-                            temporal_.eval_retarded_greens(
-                                r_obs.distance_to(r_src), degree_i, g_lags);
-
-                            for (std::size_t iq = 0; iq < rwgs_q.size(); ++iq) {
-                                const auto& rq = space_.as_rwg(rwgs_q[iq].basis_id);
-                                double ke = 0.0, kd = 0.0;
-                                contract_basis_history(rwgs_q[iq].basis_id, g_lags, ke, kd);
-                                src_vec_sum += rq.eval(r_src, rwgs_q[iq].is_plus) * (ke * wq);
-                                src_div_sum += rq.divergence(rwgs_q[iq].is_plus) * (kd * wq);
-                            }
-                        }
-
-                        for (std::size_t ip = 0; ip < rwgs_p.size(); ++ip) {
-                            const std::size_t m = rwgs_p[ip].basis_id;
-                            local_a[m] += wp * dot(fm[ip], src_vec_sum);
-                            local_b[m] += wp * dm[ip] * src_div_sum;
-                        }
-                    }
-                }
-            }
-
-#ifdef _OPENMP
-#pragma omp critical
-#endif
-            {
-                for (std::size_t m = 0; m < n; ++m) {
-                    hist_a_out[m] += local_a[m];
-                    hist_b_out[m] += local_b[m];
-                }
-            }
-        }
-    }
+    std::vector<double> g_lags(degree_i);
 
     // 2. Wire x Wire (Wire & Jwire <-> Wire & Jwire)
-    std::vector<double> g_lags(degree_i);
     for (std::size_t p = 0; p < nw; ++p) {
         const auto& refs_p = space_.bases_on_wire(p);
         if (refs_p.empty()) continue;
@@ -1160,8 +1894,9 @@ void GalerkinInteractionEngine::evaluate_fused_history(std::size_t degree_i,
             const auto& wrefs = space_.bases_on_wire(w);
             if (wrefs.empty()) continue;
             const auto& wseg = mesh.wires()[w];
-            const bool near = tri_wire_are_near(t, w);
-            const auto& ct = near ? tri_near_cache_[t] : tri_far_cache_[t];
+            const int tier = classify_tri_wire(t, w);
+            const bool near = (tier == 0);
+            const auto& ct = tri_cache_for_tier(tier, t);
             const auto& cw = near ? wire_near_cache_[w] : wire_far_cache_[w];
             const double a_sq = wseg.radius() * wseg.radius();
 
@@ -1174,7 +1909,6 @@ void GalerkinInteractionEngine::evaluate_fused_history(std::size_t degree_i,
                     const double r_a = std::sqrt((r_t - r_w).norm_sq() + a_sq);
                     temporal_.eval_retarded_greens(r_a, degree_i, g_lags);
 
-                    // Pre-contract source terms on wire & triangle sides
                     Vec3 w_vec_e(0.0, 0.0, 0.0);
                     double w_div_d = 0.0;
                     for (const auto& wref : wrefs) {
@@ -1324,6 +2058,114 @@ void GalerkinInteractionEngine::evaluate_fused_history(std::size_t degree_i,
     }
 }
 
+void GalerkinInteractionEngine::evaluate_fused_history(std::size_t degree_i,
+                                                       const std::vector<double>& e_hist,
+                                                       const std::vector<double>& d_hist,
+                                                       std::size_t hist_stride,
+                                                       std::vector<double>& hist_a_out,
+                                                       std::vector<double>& hist_b_out) const {
+    const std::size_t n = space_.size();
+    hist_a_out.assign(n, 0.0);
+    hist_b_out.assign(n, 0.0);
+    if (degree_i == 0) return;
+
+    const auto& mesh = space_.mesh();
+    const std::size_t nt = mesh.num_triangles();
+
+    auto contract_basis_history = [&](std::size_t basis_n,
+                                      const std::vector<double>& g_lags,
+                                      double& ke_out,
+                                      double& kd_out) {
+        const double* e_row = &e_hist[basis_n * hist_stride];
+        const double* d_row = &d_hist[basis_n * hist_stride];
+        double se = 0.0;
+        double sd = 0.0;
+        for (std::size_t j = 0; j < degree_i; ++j) {
+            const double gk = g_lags[degree_i - 1 - j];
+            se += e_row[j] * gk;
+            sd += d_row[j] * gk;
+        }
+        ke_out = se;
+        kd_out = sd;
+    };
+
+    // 1. Triangle x Triangle (RWG <-> RWG), 3-tier quadrature, parallelized over test triangles p.
+    if (nt > 0) {
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+        {
+            std::vector<double> g_lags(degree_i);
+            std::vector<double> local_a(n, 0.0);
+            std::vector<double> local_b(n, 0.0);
+
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 4)
+#endif
+            for (std::size_t p = 0; p < nt; ++p) {
+                const auto& rwgs_p = space_.rwgs_on_triangle(p);
+                if (rwgs_p.empty()) continue;
+
+                for (std::size_t q = 0; q < nt; ++q) {
+                    const auto& rwgs_q = space_.rwgs_on_triangle(q);
+                    if (rwgs_q.empty()) continue;
+
+                    const int tier = classify_tri_pair(p, q);
+                    const auto& cp = (p == q) ? tri_self_cache_[p] : tri_cache_for_tier(tier, p);
+                    const auto& cq = (p == q) ? tri_self_cache_[q] : tri_cache_for_tier(tier, q);
+
+                    for (std::size_t a = 0; a < cp.pts.size(); ++a) {
+                        const Vec3& r_obs = cp.pts[a];
+                        const double wp = cp.w_area[a];
+                        Vec3 fm[3];
+                        double dm[3];
+                        for (std::size_t ip = 0; ip < rwgs_p.size(); ++ip) {
+                            const auto& rp = space_.as_rwg(rwgs_p[ip].basis_id);
+                            fm[ip] = rp.eval(r_obs, rwgs_p[ip].is_plus);
+                            dm[ip] = rp.divergence(rwgs_p[ip].is_plus);
+                        }
+
+                        Vec3 src_vec_sum(0.0, 0.0, 0.0);
+                        double src_div_sum = 0.0;
+                        for (std::size_t b = 0; b < cq.pts.size(); ++b) {
+                            const Vec3& r_src = cq.pts[b];
+                            const double wq = cq.w_area[b];
+                            temporal_.eval_retarded_greens(
+                                r_obs.distance_to(r_src), degree_i, g_lags);
+
+                            for (std::size_t iq = 0; iq < rwgs_q.size(); ++iq) {
+                                const auto& rq = space_.as_rwg(rwgs_q[iq].basis_id);
+                                double ke = 0.0, kd = 0.0;
+                                contract_basis_history(rwgs_q[iq].basis_id, g_lags, ke, kd);
+                                src_vec_sum += rq.eval(r_src, rwgs_q[iq].is_plus) * (ke * wq);
+                                src_div_sum += rq.divergence(rwgs_q[iq].is_plus) * (kd * wq);
+                            }
+                        }
+
+                        for (std::size_t ip = 0; ip < rwgs_p.size(); ++ip) {
+                            const std::size_t m = rwgs_p[ip].basis_id;
+                            local_a[m] += wp * dot(fm[ip], src_vec_sum);
+                            local_b[m] += wp * dm[ip] * src_div_sum;
+                        }
+                    }
+                }
+            }
+
+#ifdef _OPENMP
+#pragma omp critical
+#endif
+            {
+                for (std::size_t m = 0; m < n; ++m) {
+                    hist_a_out[m] += local_a[m];
+                    hist_b_out[m] += local_b[m];
+                }
+            }
+        }
+    }
+
+    accumulate_non_tri_history(degree_i, e_hist, d_hist, hist_stride, hist_a_out, hist_b_out);
+}
+
 // ----------------------------------------------------------------------------
 // Direct single-lag matrices A^{(k)}, B^{(k)} for Eq. (3.18) reference tests
 // ----------------------------------------------------------------------------
@@ -1372,11 +2214,9 @@ void GalerkinInteractionEngine::assemble_single_lag_matrices(
         for (std::size_t q = 0; q < nt; ++q) {
             const auto& rq_list = space_.rwgs_on_triangle(q);
             if (rq_list.empty()) continue;
-            const bool near = triangles_are_near(p, q);
-            const auto& cp = (p == q) ? tri_self_cache_[p]
-                                      : (near ? tri_near_cache_[p] : tri_far_cache_[p]);
-            const auto& cq = (p == q) ? tri_self_cache_[q]
-                                      : (near ? tri_near_cache_[q] : tri_far_cache_[q]);
+            const int tier = classify_tri_pair(p, q);
+            const auto& cp = (p == q) ? tri_self_cache_[p] : tri_cache_for_tier(tier, p);
+            const auto& cq = (p == q) ? tri_self_cache_[q] : tri_cache_for_tier(tier, q);
             for (std::size_t a = 0; a < cp.pts.size(); ++a) {
                 for (std::size_t b = 0; b < cq.pts.size(); ++b) {
                     double gk = 0.0;
@@ -1445,8 +2285,9 @@ void GalerkinInteractionEngine::assemble_single_lag_matrices(
         for (std::size_t w = 0; w < nw; ++w) {
             const auto& wrefs = space_.bases_on_wire(w);
             if (wrefs.empty()) continue;
-            const bool near = tri_wire_are_near(t, w);
-            const auto& ct = near ? tri_near_cache_[t] : tri_far_cache_[t];
+            const int tier = classify_tri_wire(t, w);
+            const bool near = (tier == 0);
+            const auto& ct = tri_cache_for_tier(tier, t);
             const auto& cw = near ? wire_near_cache_[w] : wire_far_cache_[w];
             const double a_sq = mesh.wires()[w].radius() * mesh.wires()[w].radius();
             for (std::size_t a = 0; a < ct.pts.size(); ++a) {

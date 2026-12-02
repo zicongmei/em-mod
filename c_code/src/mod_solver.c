@@ -1,5 +1,6 @@
 #include "mod_solver.h"
 #include "laguerre.h"
+#include "march_cuda.h"
 #include "quadrature.h"
 #include "singularity.h"
 
@@ -1296,6 +1297,255 @@ int em_mod_assemble_matrices(const em_geom_t *g, const em_basis_set_t *b,
 
 /* ---------------- Phase 2: Fused Non-Singular MOD Marching ---------------- */
 
+typedef struct {
+    int max_deg;
+    em_real_t *inv_k; /* 1 / k */
+    em_real_t *c1_k;  /* (2k - 1) / k */
+    em_real_t *c2_k;  /* (k - 1) / k */
+} lag_recur_table_t;
+
+static int build_lag_recur_table(int max_deg, lag_recur_table_t *tbl) {
+    size_t cnt = (size_t)(max_deg + 1);
+    tbl->max_deg = max_deg;
+    tbl->inv_k = (em_real_t *)calloc(cnt, sizeof(em_real_t));
+    tbl->c1_k = (em_real_t *)calloc(cnt, sizeof(em_real_t));
+    tbl->c2_k = (em_real_t *)calloc(cnt, sizeof(em_real_t));
+    if (!tbl->inv_k || !tbl->c1_k || !tbl->c2_k) {
+        free(tbl->inv_k); free(tbl->c1_k); free(tbl->c2_k);
+        tbl->inv_k = tbl->c1_k = tbl->c2_k = NULL;
+        return EM_ERR_ALLOC;
+    }
+    for (int k = 1; k <= max_deg; ++k) {
+        double dk = (double)k;
+        tbl->inv_k[k] = EM_R(1.0 / dk);
+        tbl->c1_k[k] = EM_R((2.0 * dk - 1.0) / dk);
+        tbl->c2_k[k] = EM_R((dk - 1.0) / dk);
+    }
+    return EM_OK;
+}
+
+static void free_lag_recur_table(lag_recur_table_t *tbl) {
+    free(tbl->inv_k);
+    free(tbl->c1_k);
+    free(tbl->c2_k);
+    tbl->inv_k = tbl->c1_k = tbl->c2_k = NULL;
+}
+
+typedef struct {
+    size_t *near_ptr;
+    uint32_t *near_idx;
+    size_t nnz_near;
+    size_t *mid_ptr;
+    uint32_t *mid_idx;
+    size_t nnz_mid;
+} tri_csr_tiers_t;
+
+static int build_tri_csr_tiers(const em_geom_t *g, const em_basis_set_t *b,
+                               em_real_t near_ratio, em_real_t mid_ratio,
+                               tri_csr_tiers_t *out) {
+    memset(out, 0, sizeof(*out));
+    size_t nt = g->num_tris;
+    out->near_ptr = (size_t *)calloc(nt + 1, sizeof(size_t));
+    out->mid_ptr = (size_t *)calloc(nt + 1, sizeof(size_t));
+    if (!out->near_ptr || !out->mid_ptr) return EM_ERR_ALLOC;
+
+    #pragma omp parallel for schedule(static)
+    for (size_t p = 0; p < nt; ++p) {
+        if (b->tri_inc[p].count == 0) continue;
+        size_t cn = 0, cm = 0;
+        for (size_t q = 0; q < nt; ++q) {
+            if (b->tri_inc[q].count == 0) continue;
+            int tier = classify_tri_pair(g, p, q, near_ratio, mid_ratio);
+            if (tier == 0) ++cn;
+            else if (tier == 1) ++cm;
+        }
+        out->near_ptr[p + 1] = cn;
+        out->mid_ptr[p + 1] = cm;
+    }
+    for (size_t p = 0; p < nt; ++p) {
+        out->near_ptr[p + 1] += out->near_ptr[p];
+        out->mid_ptr[p + 1] += out->mid_ptr[p];
+    }
+    out->nnz_near = out->near_ptr[nt];
+    out->nnz_mid = out->mid_ptr[nt];
+    if (out->nnz_near > 0) {
+        out->near_idx = (uint32_t *)malloc(out->nnz_near * sizeof(uint32_t));
+        if (!out->near_idx) return EM_ERR_ALLOC;
+    }
+    if (out->nnz_mid > 0) {
+        out->mid_idx = (uint32_t *)malloc(out->nnz_mid * sizeof(uint32_t));
+        if (!out->mid_idx) return EM_ERR_ALLOC;
+    }
+
+    #pragma omp parallel for schedule(static)
+    for (size_t p = 0; p < nt; ++p) {
+        if (b->tri_inc[p].count == 0) continue;
+        size_t kn = out->near_ptr[p];
+        size_t km = out->mid_ptr[p];
+        for (size_t q = 0; q < nt; ++q) {
+            if (b->tri_inc[q].count == 0) continue;
+            int tier = classify_tri_pair(g, p, q, near_ratio, mid_ratio);
+            if (tier == 0) out->near_idx[kn++] = (uint32_t)q;
+            else if (tier == 1) out->mid_idx[km++] = (uint32_t)q;
+        }
+    }
+    return EM_OK;
+}
+
+static void free_tri_csr_tiers(tri_csr_tiers_t *t) {
+    free(t->near_ptr);
+    free(t->near_idx);
+    free(t->mid_ptr);
+    free(t->mid_idx);
+    memset(t, 0, sizeof(*t));
+}
+
+/*
+ * Division-free element-major (degree-contiguous) SoA single-pair Laguerre
+ * accumulator:
+ *   Ex_pt = Ex_tri[tier] + pt_idx * deg_count (contiguous in j = 0..i-1)
+ *   D_q   = D_tri_q      + q_tri  * deg_count (contiguous in j = 0..i-1)
+ */
+static inline void accum_lag_pair_qmaj(
+    em_real_t R, em_real_t s, int i, em_real_t weight,
+    const em_real_t *Ex_pt, const em_real_t *Ey_pt, const em_real_t *Ez_pt,
+    const em_real_t *D_q, const lag_recur_table_t *tbl,
+    em_real_t *Wx_acc, em_real_t *Wy_acc, em_real_t *Wz_acc,
+    em_real_t *S_acc) {
+    em_real_t x = (s / EM_C0) * R;
+    em_real_t wx = EM_R(0.0), wy = EM_R(0.0), wz = EM_R(0.0), sc = EM_R(0.0);
+    const em_real_t *inv_k = tbl->inv_k;
+    const em_real_t *c1_k = tbl->c1_k;
+    const em_real_t *c2_k = tbl->c2_k;
+
+    if (x < MOD_LAG_SMALL_X_TOL) {
+        em_real_t c = -s / (EM_R(4.0) * EM_PI * EM_C0);
+        em_real_t r0 = EM_EXP(EM_R(-0.5) * x);
+        {
+            em_real_t g1 = c * r0;
+            int j = i - 1;
+            wx += g1 * Ex_pt[j]; wy += g1 * Ey_pt[j]; wz += g1 * Ez_pt[j];
+            sc += g1 * D_q[j];
+        }
+        if (i >= 2) {
+            em_real_t r1 = (EM_R(2.0) - x) * r0;
+            em_real_t g2 = c * (EM_R(0.5) * r1);
+            int j2 = i - 2;
+            wx += g2 * Ex_pt[j2]; wy += g2 * Ey_pt[j2]; wz += g2 * Ez_pt[j2];
+            sc += g2 * D_q[j2];
+            for (int k = 3; k <= i; ++k) {
+                em_real_t r2 = (EM_R(2.0) - x * inv_k[k - 1]) * r1 - r0;
+                em_real_t gk = c * (r2 * inv_k[k]);
+                int jj = i - k;
+                wx += gk * Ex_pt[jj]; wy += gk * Ey_pt[jj]; wz += gk * Ez_pt[jj];
+                sc += gk * D_q[jj];
+                r0 = r1;
+                r1 = r2;
+            }
+        }
+    } else if (x <= EM_R(4.0) * (em_real_t)i + MOD_LAG_CUTOFF_PAD) {
+        em_real_t inv_4piR = EM_R(1.0) / (EM_R(4.0) * EM_PI * R);
+        if (x <= MOD_LAG_DIRECT_X_MAX) {
+            em_real_t p0 = EM_EXP(EM_R(-0.5) * x);
+            em_real_t p1 = (EM_R(1.0) - x) * p0;
+            {
+                em_real_t g1 = (p1 - p0) * inv_4piR;
+                int j = i - 1;
+                wx += g1 * Ex_pt[j]; wy += g1 * Ey_pt[j]; wz += g1 * Ez_pt[j];
+                sc += g1 * D_q[j];
+            }
+            for (int k = 2; k <= i; ++k) {
+                em_real_t p2 = (c1_k[k] - x * inv_k[k]) * p1 - c2_k[k] * p0;
+                em_real_t gk = (p2 - p1) * inv_4piR;
+                int jj = i - k;
+                wx += gk * Ex_pt[jj]; wy += gk * Ey_pt[jj]; wz += gk * Ez_pt[jj];
+                sc += gk * D_q[jj];
+                p0 = p1;
+                p1 = p2;
+            }
+        } else {
+            em_real_t G_buf[1024];
+            em_real_t *G = (i <= 1024)
+                               ? G_buf
+                               : (em_real_t *)malloc((size_t)i * sizeof(em_real_t));
+            if (G) {
+                em_laguerre_greens_all(R, s, i, G);
+                for (int k = 1; k <= i; ++k) {
+                    em_real_t gk = G[k - 1];
+                    int jj = i - k;
+                    wx += gk * Ex_pt[jj]; wy += gk * Ey_pt[jj]; wz += gk * Ez_pt[jj];
+                    sc += gk * D_q[jj];
+                }
+                if (G != G_buf) free(G);
+            }
+        }
+    }
+
+    *Wx_acc += weight * wx;
+    *Wy_acc += weight * wy;
+    *Wz_acc += weight * wz;
+    *S_acc += weight * sc;
+}
+
+/*
+ * 8-observation x 1-source zero-gather SIMD Laguerre accumulator.
+ * All 8 observation lanes broadcast the same L1-contiguous source history
+ * (Ex_pt[j], Ey_pt[j], Ez_pt[j], D_q[j]), giving 100% unit-stride SIMD FMA
+ * throughput with zero memory gathers. Masked/inactive lanes pass x_arr[l]=1,
+ * inv4piR_w[l]=0 so they contribute exactly 0 without branching.
+ */
+static inline void accum_lag_8obs_1src(
+    int i,
+    const em_real_t x_arr[8], const em_real_t inv4piR_w[8],
+    const em_real_t *Ex_pt, const em_real_t *Ey_pt, const em_real_t *Ez_pt,
+    const em_real_t *D_q, const lag_recur_table_t *tbl,
+    em_real_t wx[8], em_real_t wy[8], em_real_t wz[8], em_real_t sc[8]) {
+    em_real_t p0[8], p1[8];
+    const em_real_t *inv_k = tbl->inv_k;
+    const em_real_t *c1_k = tbl->c1_k;
+    const em_real_t *c2_k = tbl->c2_k;
+
+    {
+        int j = i - 1;
+        em_real_t e0x = Ex_pt[j], e0y = Ey_pt[j], e0z = Ez_pt[j], d0 = D_q[j];
+        for (int l = 0; l < 8; ++l) {
+            em_real_t xl = x_arr[l];
+            em_real_t e0 = EM_EXP(EM_R(-0.5) * xl);
+            em_real_t e1 = (EM_R(1.0) - xl) * e0;
+            em_real_t g1 = (e1 - e0) * inv4piR_w[l];
+            p0[l] = e0;
+            p1[l] = e1;
+            wx[l] += g1 * e0x;
+            wy[l] += g1 * e0y;
+            wz[l] += g1 * e0z;
+            sc[l] += g1 * d0;
+        }
+    }
+
+    for (int k = 2; k <= i; ++k) {
+        em_real_t a1 = c1_k[k];
+        em_real_t a2 = c2_k[k];
+        em_real_t ik = inv_k[k];
+        int j = i - k;
+        em_real_t exj = Ex_pt[j];
+        em_real_t eyj = Ey_pt[j];
+        em_real_t ezj = Ez_pt[j];
+        em_real_t dj = D_q[j];
+
+        #pragma omp simd
+        for (int l = 0; l < 8; ++l) {
+            em_real_t p2 = (a1 - x_arr[l] * ik) * p1[l] - a2 * p0[l];
+            em_real_t gk = (p2 - p1[l]) * inv4piR_w[l];
+            wx[l] += gk * exj;
+            wy[l] += gk * eyj;
+            wz[l] += gk * ezj;
+            sc[l] += gk * dj;
+            p0[l] = p1[l];
+            p1[l] = p2;
+        }
+    }
+}
+
 /*
  * Inline register Laguerre recurrence over lag k = 1 .. i:
  * Computes:
@@ -1579,15 +1829,48 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
     if (rc == EM_OK) rc = build_junc_rings(g, b, cfg.quad_junc_duffy, &jrings);
 
     /*
-     * Element-level history buffers (contiguous in degree j for L1 streaming):
-     *   E_tri[tier][(t * n_pts + q) * deg_count + j]
-     *   D_tri[t * deg_count + j]
-     *   E_seg[tier][(s * n_pts + q) * deg_count + j]
-     *   D_seg[s * deg_count + j]
-     *   e_junc[j_id * deg_count + j], d_junc[j_id * deg_count + j]
+     * Element-level history buffers (element-major / degree-contiguous for L1
+     * cache locality in both CPU 8-obs broadcast SIMD and CUDA warp broadcast):
+     *   Triangles:
+     *     Ex_tri[tier][(t * n_pts + q) * deg_count + j]
+     *     Ey_tri[tier][...], Ez_tri[tier][...]
+     *     D_tri_soa[t * deg_count + j]
+     *   Wires & junctions:
+     *     E_seg[tier][(s * n_pts + q) * deg_count + j], D_seg[s * deg_count + j]
+     *     e_junc[j_id * deg_count + j], d_junc[j_id * deg_count + j]
      */
-    vec3_t *E_tri[3] = {NULL, NULL, NULL};
-    em_real_t *D_tri = NULL;
+    em_real_t *Ex_tri[3] = {NULL, NULL, NULL};
+    em_real_t *Ey_tri[3] = {NULL, NULL, NULL};
+    em_real_t *Ez_tri[3] = {NULL, NULL, NULL};
+    em_real_t *D_tri_soa = NULL;
+    size_t q_total[3] = {0, 0, 0};
+
+    /* SoA geometry, far-tier output buffer & CSR neighbor tiers */
+    em_real_t *pos_x[3] = {NULL, NULL, NULL};
+    em_real_t *pos_y[3] = {NULL, NULL, NULL};
+    em_real_t *pos_z[3] = {NULL, NULL, NULL};
+    em_real_t *far_Wx = NULL, *far_Wy = NULL, *far_Wz = NULL, *far_S = NULL;
+    em_real_t *tri_cx = NULL, *tri_cy = NULL, *tri_cz = NULL;
+    uint8_t *tri_has_rwg = NULL;
+    tri_csr_tiers_t tri_csr;
+    memset(&tri_csr, 0, sizeof(tri_csr));
+
+    lag_recur_table_t lag_tbl;
+    memset(&lag_tbl, 0, sizeof(lag_tbl));
+    if (rc == EM_OK) rc = build_lag_recur_table(I, &lag_tbl);
+
+#ifdef EM_ENABLE_CUDA
+    em_march_cuda_t *march_cuda = NULL;
+    em_real_t *gpu_Wx[3] = {NULL, NULL, NULL};
+    em_real_t *gpu_Wy[3] = {NULL, NULL, NULL};
+    em_real_t *gpu_Wz[3] = {NULL, NULL, NULL};
+    em_real_t *gpu_S[3] = {NULL, NULL, NULL};
+    em_real_t *slice_Ex[3] = {NULL, NULL, NULL};
+    em_real_t *slice_Ey[3] = {NULL, NULL, NULL};
+    em_real_t *slice_Ez[3] = {NULL, NULL, NULL};
+    em_real_t *slice_D = NULL;
+#endif
+
     vec3_t *E_seg[2] = {NULL, NULL};
     em_real_t *D_seg = NULL;
     em_real_t *e_junc = NULL;
@@ -1604,14 +1887,98 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
     }
 
     if (rc == EM_OK && g->num_tris > 0 && b->num_rwg > 0) {
-        D_tri = (em_real_t *)calloc(g->num_tris * deg_count, sizeof(em_real_t));
-        if (!D_tri) rc = EM_ERR_ALLOC;
-        for (int tier = 0; tier < 3 && rc == EM_OK; ++tier) {
-            size_t cnt =
-                g->num_tris * (size_t)tri_tiers[tier].n_pts * deg_count;
-            E_tri[tier] = (vec3_t *)calloc(cnt, sizeof(vec3_t));
-            if (!E_tri[tier]) rc = EM_ERR_ALLOC;
+        D_tri_soa =
+            (em_real_t *)calloc(g->num_tris * deg_count, sizeof(em_real_t));
+        tri_cx = (em_real_t *)malloc(g->num_tris * sizeof(em_real_t));
+        tri_cy = (em_real_t *)malloc(g->num_tris * sizeof(em_real_t));
+        tri_cz = (em_real_t *)malloc(g->num_tris * sizeof(em_real_t));
+        tri_has_rwg = (uint8_t *)malloc(g->num_tris * sizeof(uint8_t));
+        if (!D_tri_soa || !tri_cx || !tri_cy || !tri_cz || !tri_has_rwg) {
+            rc = EM_ERR_ALLOC;
+        } else {
+            for (size_t t = 0; t < g->num_tris; ++t) {
+                tri_cx[t] = g->tri_centroids[t].x;
+                tri_cy[t] = g->tri_centroids[t].y;
+                tri_cz[t] = g->tri_centroids[t].z;
+                tri_has_rwg[t] = (b->tri_inc[t].count > 0) ? 1u : 0u;
+            }
         }
+        for (int tier = 0; tier < 3 && rc == EM_OK; ++tier) {
+            q_total[tier] = g->num_tris * (size_t)tri_tiers[tier].n_pts;
+            size_t cnt = q_total[tier] * deg_count;
+            Ex_tri[tier] = (em_real_t *)calloc(cnt, sizeof(em_real_t));
+            Ey_tri[tier] = (em_real_t *)calloc(cnt, sizeof(em_real_t));
+            Ez_tri[tier] = (em_real_t *)calloc(cnt, sizeof(em_real_t));
+            pos_x[tier] = (em_real_t *)malloc(q_total[tier] * sizeof(em_real_t));
+            pos_y[tier] = (em_real_t *)malloc(q_total[tier] * sizeof(em_real_t));
+            pos_z[tier] = (em_real_t *)malloc(q_total[tier] * sizeof(em_real_t));
+            if (!Ex_tri[tier] || !Ey_tri[tier] || !Ez_tri[tier] ||
+                !pos_x[tier] || !pos_y[tier] || !pos_z[tier]) {
+                rc = EM_ERR_ALLOC;
+            } else {
+                for (size_t k = 0; k < q_total[tier]; ++k) {
+                    pos_x[tier][k] = tri_tiers[tier].pos[k].x;
+                    pos_y[tier][k] = tri_tiers[tier].pos[k].y;
+                    pos_z[tier][k] = tri_tiers[tier].pos[k].z;
+                }
+            }
+        }
+        if (rc == EM_OK) {
+            far_Wx = (em_real_t *)malloc(q_total[2] * sizeof(em_real_t));
+            far_Wy = (em_real_t *)malloc(q_total[2] * sizeof(em_real_t));
+            far_Wz = (em_real_t *)malloc(q_total[2] * sizeof(em_real_t));
+            far_S = (em_real_t *)malloc(q_total[2] * sizeof(em_real_t));
+            if (!far_Wx || !far_Wy || !far_Wz || !far_S) {
+                rc = EM_ERR_ALLOC;
+            }
+        }
+        if (rc == EM_OK) {
+            rc = build_tri_csr_tiers(g, b, cfg.near_ratio, cfg.mid_ratio,
+                                     &tri_csr);
+        }
+#ifdef EM_ENABLE_CUDA
+        if (rc == EM_OK && sol->backend_used &&
+            strcmp(sol->backend_used, "cuda") == 0) {
+            int n_pts_arr[3] = {tri_tiers[0].n_pts, tri_tiers[1].n_pts,
+                                tri_tiers[2].n_pts};
+            const em_real_t *px_arr[3] = {pos_x[0], pos_x[1], pos_x[2]};
+            const em_real_t *py_arr[3] = {pos_y[0], pos_y[1], pos_y[2]};
+            const em_real_t *pz_arr[3] = {pos_z[0], pos_z[1], pos_z[2]};
+            const em_real_t *aw_arr[3] = {tri_tiers[0].aw, tri_tiers[1].aw,
+                                          tri_tiers[2].aw};
+            int crc = em_march_cuda_create(
+                g->num_tris, n_pts_arr, px_arr, py_arr, pz_arr, aw_arr,
+                tri_cx, tri_cy, tri_cz, g->tri_h, tri_has_rwg, cfg.mid_ratio,
+                tri_csr.near_ptr, tri_csr.near_idx, tri_csr.nnz_near,
+                tri_csr.mid_ptr, tri_csr.mid_idx, tri_csr.nnz_mid, I, s,
+                &march_cuda);
+            if (crc == EM_OK) {
+                slice_D = (em_real_t *)calloc(g->num_tris, sizeof(em_real_t));
+                if (!slice_D) rc = EM_ERR_ALLOC;
+                for (int tier = 0; tier < 3 && rc == EM_OK; ++tier) {
+                    gpu_Wx[tier] =
+                        (em_real_t *)malloc(q_total[tier] * sizeof(em_real_t));
+                    gpu_Wy[tier] =
+                        (em_real_t *)malloc(q_total[tier] * sizeof(em_real_t));
+                    gpu_Wz[tier] =
+                        (em_real_t *)malloc(q_total[tier] * sizeof(em_real_t));
+                    gpu_S[tier] =
+                        (em_real_t *)malloc(q_total[tier] * sizeof(em_real_t));
+                    slice_Ex[tier] =
+                        (em_real_t *)calloc(q_total[tier], sizeof(em_real_t));
+                    slice_Ey[tier] =
+                        (em_real_t *)calloc(q_total[tier], sizeof(em_real_t));
+                    slice_Ez[tier] =
+                        (em_real_t *)calloc(q_total[tier], sizeof(em_real_t));
+                    if (!gpu_Wx[tier] || !gpu_Wy[tier] || !gpu_Wz[tier] ||
+                        !gpu_S[tier] || !slice_Ex[tier] || !slice_Ey[tier] ||
+                        !slice_Ez[tier]) {
+                        rc = EM_ERR_ALLOC;
+                    }
+                }
+            }
+        }
+#endif
     }
 
     if (rc == EM_OK && g->num_segs > 0 &&
@@ -1637,13 +2004,26 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
     if (rc != EM_OK) {
         for (int k = 0; k < 3; ++k) {
             free_tri_tier(&tri_tiers[k]);
-            free(E_tri[k]);
+            free(Ex_tri[k]); free(Ey_tri[k]); free(Ez_tri[k]);
+            free(pos_x[k]); free(pos_y[k]); free(pos_z[k]);
+#ifdef EM_ENABLE_CUDA
+            free(gpu_Wx[k]); free(gpu_Wy[k]); free(gpu_Wz[k]); free(gpu_S[k]);
+            free(slice_Ex[k]); free(slice_Ey[k]); free(slice_Ez[k]);
+#endif
         }
+#ifdef EM_ENABLE_CUDA
+        free(slice_D);
+        em_march_cuda_destroy(march_cuda);
+#endif
+        free(far_Wx); free(far_Wy); free(far_Wz); free(far_S);
+        free_tri_csr_tiers(&tri_csr);
+        free_lag_recur_table(&lag_tbl);
+        free(tri_cx); free(tri_cy); free(tri_cz); free(tri_has_rwg);
         for (int k = 0; k < 2; ++k) {
             free_seg_tier(&seg_tiers[k]);
             free(E_seg[k]);
         }
-        free(D_tri); free(D_seg); free(e_junc); free(d_junc);
+        free(D_tri_soa); free(D_seg); free(e_junc); free(d_junc);
         free_junc_rings(jrings, b->num_junc);
         free(e_tilde); free(d_tilde); free(e_cur); free(d_cur); free(gamma);
         em_linsolver_destroy(solver);
@@ -1680,6 +2060,183 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
 
             /* (i) Observation on RWG triangles (sources: Tri + Seg + Jsurf) */
             if (g->num_tris > 0 && b->num_rwg > 0) {
+                int used_cuda_tri = 0;
+#ifdef EM_ENABLE_CUDA
+                if (march_cuda) {
+                    if (em_march_cuda_eval_degree(march_cuda, i, gpu_Wx, gpu_Wy,
+                                                  gpu_Wz, gpu_S) == EM_OK) {
+                        used_cuda_tri = 1;
+                    }
+                }
+#endif
+                if (!used_cuda_tri) {
+                    /*
+                     * Tier 2 (far) CPU pass: 8-observation x 1-source zero-gather
+                     * broadcast SIMD across all far-tier observation points.
+                     */
+                    const int tier = 2;
+                    const tri_tier_t *tt = &tri_tiers[tier];
+                    const int nq = tt->n_pts;
+                    const size_t n_obs_tot = q_total[tier];
+                    const size_t n_blocks = (n_obs_tot + 7u) / 8u;
+                    const em_real_t s_over_c = s / EM_C0;
+                    const em_real_t x_cutoff =
+                        EM_R(4.0) * (em_real_t)i + MOD_LAG_CUTOFF_PAD;
+                    const em_real_t inv_4pi =
+                        EM_R(1.0) / (EM_R(4.0) * EM_PI);
+                    const em_real_t far_ratio =
+                        (cfg.mid_ratio > cfg.near_ratio) ? cfg.mid_ratio
+                                                         : cfg.near_ratio;
+
+                    #pragma omp parallel for schedule(dynamic, 4)
+                    for (size_t blk = 0; blk < n_blocks; ++blk) {
+                        const size_t obs0 = blk * 8u;
+                        size_t p_lane[8];
+                        uint8_t v_lane[8];
+                        em_real_t ox[8], oy[8], oz[8];
+                        int any_valid = 0;
+                        for (int l = 0; l < 8; ++l) {
+                            size_t idx = obs0 + (size_t)l;
+                            if (idx < n_obs_tot) {
+                                size_t p = idx / (size_t)nq;
+                                p_lane[l] = p;
+                                v_lane[l] = tri_has_rwg[p];
+                                ox[l] = pos_x[tier][idx];
+                                oy[l] = pos_y[tier][idx];
+                                oz[l] = pos_z[tier][idx];
+                                if (v_lane[l]) any_valid = 1;
+                            } else {
+                                p_lane[l] = 0;
+                                v_lane[l] = 0;
+                                ox[l] = oy[l] = oz[l] = EM_R(0.0);
+                            }
+                        }
+                        if (!any_valid) {
+                            for (int l = 0; l < 8 && obs0 + (size_t)l < n_obs_tot; ++l) {
+                                far_Wx[obs0 + (size_t)l] = EM_R(0.0);
+                                far_Wy[obs0 + (size_t)l] = EM_R(0.0);
+                                far_Wz[obs0 + (size_t)l] = EM_R(0.0);
+                                far_S[obs0 + (size_t)l] = EM_R(0.0);
+                            }
+                            continue;
+                        }
+
+                        /* Deduplicate the <= 8 test triangles in this 8-pt block */
+                        size_t uniq_p[8];
+                        int lane_u[8];
+                        int n_uniq = 0;
+                        for (int l = 0; l < 8; ++l) {
+                            if (!v_lane[l]) {
+                                lane_u[l] = -1;
+                                continue;
+                            }
+                            int found = -1;
+                            for (int u = 0; u < n_uniq; ++u) {
+                                if (uniq_p[u] == p_lane[l]) {
+                                    found = u;
+                                    break;
+                                }
+                            }
+                            if (found < 0) {
+                                found = n_uniq;
+                                uniq_p[n_uniq++] = p_lane[l];
+                            }
+                            lane_u[l] = found;
+                        }
+                        em_real_t ucx[8], ucy[8], ucz[8], uh[8];
+                        for (int u = 0; u < n_uniq; ++u) {
+                            size_t p = uniq_p[u];
+                            ucx[u] = tri_cx[p];
+                            ucy[u] = tri_cy[p];
+                            ucz[u] = tri_cz[p];
+                            uh[u] = g->tri_h[p];
+                        }
+
+                        em_real_t wx[8] = {0}, wy[8] = {0}, wz[8] = {0}, sc[8] = {0};
+
+                        for (size_t q = 0; q < g->num_tris; ++q) {
+                            if (!tri_has_rwg[q]) continue;
+                            em_real_t qcx = tri_cx[q], qcy = tri_cy[q],
+                                      qcz = tri_cz[q], qh = g->tri_h[q];
+                            uint8_t u_far[8];
+                            int any_far = 0;
+                            for (int u = 0; u < n_uniq; ++u) {
+                                if (uniq_p[u] == q) {
+                                    u_far[u] = 0;
+                                    continue;
+                                }
+                                em_real_t dcx = ucx[u] - qcx;
+                                em_real_t dcy = ucy[u] - qcy;
+                                em_real_t dcz = ucz[u] - qcz;
+                                em_real_t dist_c =
+                                    EM_SQRT(dcx * dcx + dcy * dcy + dcz * dcz);
+                                em_real_t hmax = (uh[u] > qh) ? uh[u] : qh;
+                                u_far[u] = (dist_c >= far_ratio * hmax) ? 1u : 0u;
+                                any_far |= u_far[u];
+                            }
+                            if (!any_far) continue;
+
+                            const em_real_t *Dq = D_tri_soa + q * deg_count;
+                            const size_t q_base = q * (size_t)nq;
+                            for (int b_pt = 0; b_pt < nq; ++b_pt) {
+                                const size_t qb = q_base + (size_t)b_pt;
+                                const em_real_t sx = pos_x[tier][qb];
+                                const em_real_t sy = pos_y[tier][qb];
+                                const em_real_t sz = pos_z[tier][qb];
+                                const em_real_t sw = tt->aw[qb];
+                                const em_real_t *Exq = Ex_tri[tier] + qb * deg_count;
+                                const em_real_t *Eyq = Ey_tri[tier] + qb * deg_count;
+                                const em_real_t *Ezq = Ez_tri[tier] + qb * deg_count;
+
+                                em_real_t x_arr[8], inv_w[8];
+                                int active_simd = 0;
+                                for (int l = 0; l < 8; ++l) {
+                                    int u = lane_u[l];
+                                    if (u < 0 || !u_far[u]) {
+                                        x_arr[l] = EM_R(1.0);
+                                        inv_w[l] = EM_R(0.0);
+                                        continue;
+                                    }
+                                    em_real_t dx = ox[l] - sx;
+                                    em_real_t dy = oy[l] - sy;
+                                    em_real_t dz = oz[l] - sz;
+                                    em_real_t R = EM_SQRT(dx * dx + dy * dy + dz * dz);
+                                    em_real_t x = s_over_c * R;
+                                    if (x >= MOD_LAG_SMALL_X_TOL &&
+                                        x <= MOD_LAG_DIRECT_X_MAX &&
+                                        x <= x_cutoff) {
+                                        x_arr[l] = x;
+                                        inv_w[l] = (inv_4pi / R) * sw;
+                                        active_simd = 1;
+                                    } else {
+                                        x_arr[l] = EM_R(1.0);
+                                        inv_w[l] = EM_R(0.0);
+                                        if (x <= x_cutoff) {
+                                            accum_lag_pair_qmaj(
+                                                R, s, i, sw, Exq, Eyq, Ezq, Dq,
+                                                &lag_tbl, &wx[l], &wy[l],
+                                                &wz[l], &sc[l]);
+                                        }
+                                    }
+                                }
+                                if (active_simd) {
+                                    accum_lag_8obs_1src(
+                                        i, x_arr, inv_w, Exq, Eyq, Ezq, Dq,
+                                        &lag_tbl, wx, wy, wz, sc);
+                                }
+                            }
+                        }
+
+                        for (int l = 0; l < 8 && obs0 + (size_t)l < n_obs_tot; ++l) {
+                            size_t idx = obs0 + (size_t)l;
+                            far_Wx[idx] = wx[l];
+                            far_Wy[idx] = wy[l];
+                            far_Wz[idx] = wz[l];
+                            far_S[idx] = sc[l];
+                        }
+                    }
+                }
+
                 #pragma omp parallel for schedule(dynamic, 4)
                 for (size_t p = 0; p < g->num_tris; ++p) {
                     const em_tri_inc_t *inc_p = &b->tri_inc[p];
@@ -1698,40 +2255,174 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
                             : (em_real_t *)calloc((size_t)np_b,
                                                   sizeof(em_real_t));
 
-                    /* Source: all RWG triangles q */
-                    for (size_t q = 0; q < g->num_tris; ++q) {
-                        if (b->tri_inc[q].count == 0) continue;
-                        int tier = classify_tri_pair(g, p, q, cfg.near_ratio,
-                                                     cfg.mid_ratio);
-                        const tri_tier_t *tt = &tri_tiers[tier];
-                        int nq = tt->n_pts;
-                        const vec3_t *pos_p = tt->pos + p * (size_t)nq;
-                        const em_real_t *aw_p = tt->aw + p * (size_t)nq;
-                        const vec3_t *pos_q = tt->pos + q * (size_t)nq;
-                        const em_real_t *aw_q = tt->aw + q * (size_t)nq;
-                        const em_real_t *Dq = D_tri + q * deg_count;
-
-                        for (int a = 0; a < nq; ++a) {
-                            vec3_t ra = pos_p[a];
-                            vec3_t Wa = vec3_zero();
-                            em_real_t Sa = EM_R(0.0);
-                            for (int b_pt = 0; b_pt < nq; ++b_pt) {
-                                em_real_t R = vec3_dist(ra, pos_q[b_pt]);
-                                const vec3_t *Eqb =
-                                    E_tri[tier] +
-                                    (q * (size_t)nq + (size_t)b_pt) * deg_count;
-                                accum_lag_pair(R, s, i, aw_q[b_pt], Eqb, Dq,
-                                               &Wa, &Sa);
+                    /* Source: all RWG triangles q (CUDA GPU or 8-obs SIMD CPU) */
+                    if (used_cuda_tri) {
+#ifdef EM_ENABLE_CUDA
+                        for (int tier = 0; tier < 3; ++tier) {
+                            const tri_tier_t *tt = &tri_tiers[tier];
+                            int nq = tt->n_pts;
+                            size_t base = p * (size_t)nq;
+                            const vec3_t *pos_p = tt->pos + base;
+                            const em_real_t *aw_p = tt->aw + base;
+                            for (int a = 0; a < nq; ++a) {
+                                size_t obs = base + (size_t)a;
+                                vec3_t Wa = vec3_make(gpu_Wx[tier][obs],
+                                                      gpu_Wy[tier][obs],
+                                                      gpu_Wz[tier][obs]);
+                                em_real_t Sa = gpu_S[tier][obs];
+                                vec3_t ra = pos_p[a];
+                                em_real_t wa = aw_p[a];
+                                for (int im = 0; im < np_b; ++im) {
+                                    int m = inc_p->basis_idx[im];
+                                    int8_t sm = inc_p->sign[im];
+                                    vec3_t fm =
+                                        em_rwg_eval(g, &b->rwg[m], sm, ra);
+                                    em_real_t dm = (sm > 0)
+                                                       ? b->rwg[m].div_plus
+                                                       : b->rwg[m].div_minus;
+                                    pk[im] += wa * vec3_dot(fm, Wa);
+                                    ph[im] += wa * dm * Sa;
+                                }
                             }
-                            em_real_t wa = aw_p[a];
-                            for (int im = 0; im < np_b; ++im) {
-                                int m = inc_p->basis_idx[im];
-                                int8_t sm = inc_p->sign[im];
-                                vec3_t fm = em_rwg_eval(g, &b->rwg[m], sm, ra);
-                                em_real_t dm = (sm > 0) ? b->rwg[m].div_plus
-                                                        : b->rwg[m].div_minus;
-                                pk[im] += wa * vec3_dot(fm, Wa);
-                                ph[im] += wa * dm * Sa;
+                        }
+#endif
+                    } else {
+                        const em_real_t s_over_c = s / EM_C0;
+                        const em_real_t x_cutoff =
+                            EM_R(4.0) * (em_real_t)i + MOD_LAG_CUTOFF_PAD;
+                        const em_real_t inv_4pi =
+                            EM_R(1.0) / (EM_R(4.0) * EM_PI);
+
+                        /* Test precomputed Tier 2 (far) observation potentials */
+                        {
+                            const tri_tier_t *tt = &tri_tiers[2];
+                            int nq = tt->n_pts;
+                            size_t base = p * (size_t)nq;
+                            const vec3_t *pos_p = tt->pos + base;
+                            const em_real_t *aw_p = tt->aw + base;
+                            for (int a = 0; a < nq; ++a) {
+                                size_t obs = base + (size_t)a;
+                                vec3_t Wa = vec3_make(far_Wx[obs], far_Wy[obs],
+                                                      far_Wz[obs]);
+                                em_real_t Sa = far_S[obs];
+                                vec3_t ra = pos_p[a];
+                                em_real_t wa = aw_p[a];
+                                for (int im = 0; im < np_b; ++im) {
+                                    int m = inc_p->basis_idx[im];
+                                    int8_t sm = inc_p->sign[im];
+                                    vec3_t fm =
+                                        em_rwg_eval(g, &b->rwg[m], sm, ra);
+                                    em_real_t dm = (sm > 0)
+                                                       ? b->rwg[m].div_plus
+                                                       : b->rwg[m].div_minus;
+                                    pk[im] += wa * vec3_dot(fm, Wa);
+                                    ph[im] += wa * dm * Sa;
+                                }
+                            }
+                        }
+
+                        /* Tier 0 (near) and Tier 1 (mid) via CSR + 8-obs broadcast SIMD */
+                        for (int tier = 0; tier < 2; ++tier) {
+                            const size_t *rptr =
+                                (tier == 0) ? tri_csr.near_ptr : tri_csr.mid_ptr;
+                            const uint32_t *cidx =
+                                (tier == 0) ? tri_csr.near_idx : tri_csr.mid_idx;
+                            size_t e_start = rptr[p];
+                            size_t e_end = rptr[p + 1];
+                            if (e_start == e_end) continue;
+
+                            const tri_tier_t *tt = &tri_tiers[tier];
+                            int nq = tt->n_pts;
+                            const vec3_t *pos_p = tt->pos + p * (size_t)nq;
+                            const em_real_t *aw_p = tt->aw + p * (size_t)nq;
+
+                            for (int a0 = 0; a0 < nq; a0 += 8) {
+                                int n_lanes = (a0 + 8 <= nq) ? 8 : (nq - a0);
+                                em_real_t ox[8], oy[8], oz[8];
+                                for (int l = 0; l < 8; ++l) {
+                                    int idx = a0 + (l < n_lanes ? l : 0);
+                                    ox[l] = pos_p[idx].x;
+                                    oy[l] = pos_p[idx].y;
+                                    oz[l] = pos_p[idx].z;
+                                }
+                                em_real_t wx[8] = {0}, wy[8] = {0}, wz[8] = {0},
+                                          sc[8] = {0};
+
+                                for (size_t ei = e_start; ei < e_end; ++ei) {
+                                    size_t q = (size_t)cidx[ei];
+                                    const em_real_t *Dq = D_tri_soa + q * deg_count;
+                                    size_t q_base = q * (size_t)nq;
+                                    for (int b_pt = 0; b_pt < nq; ++b_pt) {
+                                        size_t qb = q_base + (size_t)b_pt;
+                                        em_real_t sx = pos_x[tier][qb];
+                                        em_real_t sy = pos_y[tier][qb];
+                                        em_real_t sz = pos_z[tier][qb];
+                                        em_real_t sw = tt->aw[qb];
+                                        const em_real_t *Exq =
+                                            Ex_tri[tier] + qb * deg_count;
+                                        const em_real_t *Eyq =
+                                            Ey_tri[tier] + qb * deg_count;
+                                        const em_real_t *Ezq =
+                                            Ez_tri[tier] + qb * deg_count;
+
+                                        em_real_t x_arr[8], inv_w[8];
+                                        int active_simd = 0;
+                                        for (int l = 0; l < 8; ++l) {
+                                            if (l >= n_lanes) {
+                                                x_arr[l] = EM_R(1.0);
+                                                inv_w[l] = EM_R(0.0);
+                                                continue;
+                                            }
+                                            em_real_t dx = ox[l] - sx;
+                                            em_real_t dy = oy[l] - sy;
+                                            em_real_t dz = oz[l] - sz;
+                                            em_real_t R = EM_SQRT(
+                                                dx * dx + dy * dy + dz * dz);
+                                            em_real_t x = s_over_c * R;
+                                            if (x >= MOD_LAG_SMALL_X_TOL &&
+                                                x <= MOD_LAG_DIRECT_X_MAX &&
+                                                x <= x_cutoff) {
+                                                x_arr[l] = x;
+                                                inv_w[l] = (inv_4pi / R) * sw;
+                                                active_simd = 1;
+                                            } else {
+                                                x_arr[l] = EM_R(1.0);
+                                                inv_w[l] = EM_R(0.0);
+                                                if (x <= x_cutoff) {
+                                                    accum_lag_pair_qmaj(
+                                                        R, s, i, sw, Exq, Eyq,
+                                                        Ezq, Dq, &lag_tbl,
+                                                        &wx[l], &wy[l], &wz[l],
+                                                        &sc[l]);
+                                                }
+                                            }
+                                        }
+                                        if (active_simd) {
+                                            accum_lag_8obs_1src(
+                                                i, x_arr, inv_w, Exq, Eyq, Ezq,
+                                                Dq, &lag_tbl, wx, wy, wz, sc);
+                                        }
+                                    }
+                                }
+
+                                for (int l = 0; l < n_lanes; ++l) {
+                                    int a = a0 + l;
+                                    vec3_t Wa = vec3_make(wx[l], wy[l], wz[l]);
+                                    em_real_t Sa = sc[l];
+                                    vec3_t ra = pos_p[a];
+                                    em_real_t wa = aw_p[a];
+                                    for (int im = 0; im < np_b; ++im) {
+                                        int m = inc_p->basis_idx[im];
+                                        int8_t sm = inc_p->sign[im];
+                                        vec3_t fm =
+                                            em_rwg_eval(g, &b->rwg[m], sm, ra);
+                                        em_real_t dm = (sm > 0)
+                                                           ? b->rwg[m].div_plus
+                                                           : b->rwg[m].div_minus;
+                                        pk[im] += wa * vec3_dot(fm, Wa);
+                                        ph[im] += wa * dm * Sa;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1914,7 +2605,6 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
                             const em_real_t *lw_u = st->lw + u * (size_t)nqu;
                             const vec3_t *pos_q = tt->pos + q * (size_t)nqq;
                             const em_real_t *aw_q = tt->aw + q * (size_t)nqq;
-                            const em_real_t *Dq = D_tri + q * deg_count;
 
                             for (int a = 0; a < nqu; ++a) {
                                 vec3_t ra = pos_u[a];
@@ -1923,12 +2613,14 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
                                 for (int b_pt = 0; b_pt < nqq; ++b_pt) {
                                     em_real_t R = EM_SQRT(
                                         vec3_dist2(ra, pos_q[b_pt]) + au2);
-                                    const vec3_t *Eqb =
-                                        E_tri[tier] +
-                                        (q * (size_t)nqq + (size_t)b_pt) *
-                                            deg_count;
-                                    accum_lag_pair(R, s, i, aw_q[b_pt], Eqb, Dq,
-                                                   &Wa, &Sa);
+                                    size_t qb = q * (size_t)nqq + (size_t)b_pt;
+                                    accum_lag_pair_qmaj(
+                                        R, s, i, aw_q[b_pt],
+                                        Ex_tri[tier] + qb * deg_count,
+                                        Ey_tri[tier] + qb * deg_count,
+                                        Ez_tri[tier] + qb * deg_count,
+                                        D_tri_soa + q * deg_count, &lag_tbl,
+                                        &Wa.x, &Wa.y, &Wa.z, &Sa);
                                 }
                                 em_real_t wa = lw_u[a];
                                 for (int im = 0; im < nu_b; ++im) {
@@ -2027,15 +2719,17 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
                         int nqq = tt->n_pts;
                         const vec3_t *pos_q = tt->pos + q * (size_t)nqq;
                         const em_real_t *aw_q = tt->aw + q * (size_t)nqq;
-                        const em_real_t *Dq = D_tri + q * deg_count;
 
                         for (int b_pt = 0; b_pt < nqq; ++b_pt) {
                             em_real_t R = vec3_dist(ra, pos_q[b_pt]);
-                            const vec3_t *Eqb =
-                                E_tri[tier] +
-                                (q * (size_t)nqq + (size_t)b_pt) * deg_count;
-                            accum_lag_pair(R, s, i, aw_q[b_pt], Eqb, Dq, &Wa,
-                                           &Sa);
+                            size_t qb = q * (size_t)nqq + (size_t)b_pt;
+                            accum_lag_pair_qmaj(
+                                R, s, i, aw_q[b_pt],
+                                Ex_tri[tier] + qb * deg_count,
+                                Ey_tri[tier] + qb * deg_count,
+                                Ez_tri[tier] + qb * deg_count,
+                                D_tri_soa + q * deg_count, &lag_tbl,
+                                &Wa.x, &Wa.y, &Wa.z, &Sa);
                         }
                     }
 
@@ -2123,11 +2817,15 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
                                                       : b->rwg[n].div_minus;
                     dt += d_cur[n] * dn;
                 }
-                D_tri[t * deg_count + (size_t)i] = dt;
+                D_tri_soa[t * deg_count + (size_t)i] = dt;
+#ifdef EM_ENABLE_CUDA
+                if (slice_D) slice_D[t] = dt;
+#endif
 
                 for (int tier = 0; tier < 3; ++tier) {
                     int nq = tri_tiers[tier].n_pts;
-                    const vec3_t *pos_t = tri_tiers[tier].pos + t * (size_t)nq;
+                    size_t base = t * (size_t)nq;
+                    const vec3_t *pos_t = tri_tiers[tier].pos + base;
                     for (int q = 0; q < nq; ++q) {
                         vec3_t et = vec3_zero();
                         for (int k = 0; k < inc->count; ++k) {
@@ -2136,11 +2834,33 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
                                                     pos_t[q]);
                             et = vec3_axpy(e_cur[n], fn, et);
                         }
-                        E_tri[tier][(t * (size_t)nq + (size_t)q) * deg_count +
-                                    (size_t)i] = et;
+                        size_t pt = base + (size_t)q;
+                        size_t off = pt * deg_count + (size_t)i;
+                        Ex_tri[tier][off] = et.x;
+                        Ey_tri[tier][off] = et.y;
+                        Ez_tri[tier][off] = et.z;
+#ifdef EM_ENABLE_CUDA
+                        if (slice_Ex[tier]) {
+                            slice_Ex[tier][pt] = et.x;
+                            slice_Ey[tier][pt] = et.y;
+                            slice_Ez[tier][pt] = et.z;
+                        }
+#endif
                     }
                 }
             }
+#ifdef EM_ENABLE_CUDA
+            if (march_cuda && i < I) {
+                const em_real_t *cx[3] = {slice_Ex[0], slice_Ex[1], slice_Ex[2]};
+                const em_real_t *cy[3] = {slice_Ey[0], slice_Ey[1], slice_Ey[2]};
+                const em_real_t *cz[3] = {slice_Ez[0], slice_Ez[1], slice_Ez[2]};
+                if (em_march_cuda_push_degree(march_cuda, i, cx, cy, cz,
+                                              slice_D) != EM_OK) {
+                    em_march_cuda_destroy(march_cuda);
+                    march_cuda = NULL;
+                }
+            }
+#endif
         }
 
         if (g->num_segs > 0 && (b->num_wire > 0 || b->num_junc > 0)) {
@@ -2185,13 +2905,41 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
     /* Cleanup temporaries */
     for (int k = 0; k < 3; ++k) {
         free_tri_tier(&tri_tiers[k]);
-        free(E_tri[k]);
+        free(Ex_tri[k]);
+        free(Ey_tri[k]);
+        free(Ez_tri[k]);
+        free(pos_x[k]);
+        free(pos_y[k]);
+        free(pos_z[k]);
+#ifdef EM_ENABLE_CUDA
+        free(gpu_Wx[k]);
+        free(gpu_Wy[k]);
+        free(gpu_Wz[k]);
+        free(gpu_S[k]);
+        free(slice_Ex[k]);
+        free(slice_Ey[k]);
+        free(slice_Ez[k]);
+#endif
     }
+#ifdef EM_ENABLE_CUDA
+    free(slice_D);
+    em_march_cuda_destroy(march_cuda);
+#endif
+    free(far_Wx);
+    free(far_Wy);
+    free(far_Wz);
+    free(far_S);
+    free_tri_csr_tiers(&tri_csr);
+    free_lag_recur_table(&lag_tbl);
+    free(tri_cx);
+    free(tri_cy);
+    free(tri_cz);
+    free(tri_has_rwg);
     for (int k = 0; k < 2; ++k) {
         free_seg_tier(&seg_tiers[k]);
         free(E_seg[k]);
     }
-    free(D_tri);
+    free(D_tri_soa);
     free(D_seg);
     free(e_junc);
     free(d_junc);

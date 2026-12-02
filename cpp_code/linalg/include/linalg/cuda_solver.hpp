@@ -58,6 +58,16 @@ class CudaMatrixOperator final : public MatrixOperator {
               Real alpha = Real{1},
               Real beta = Real{0}) const override;
 
+    std::unique_ptr<PreparedMatrix> prepare_symmetric(
+        const DenseMatrix<Real>& sym_matrix) const override;
+
+    void symv_prepared(const PreparedMatrix& prepared,
+                       const DenseMatrix<Real>& fallback_matrix,
+                       const std::vector<Real>& x,
+                       std::vector<Real>& y,
+                       Real alpha = Real{1},
+                       Real beta = Real{0}) const override;
+
   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

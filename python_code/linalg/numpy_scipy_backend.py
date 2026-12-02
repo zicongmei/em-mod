@@ -32,6 +32,20 @@ def _np_dtype() -> Any:
     return _np.float32 if is_single_precision() else _np.float64
 
 
+def _np_to_real_array(vec: Any) -> array:
+    dt = _np_dtype()
+    arr = array(array_typecode())
+    arr.frombytes(_np.ascontiguousarray(vec, dtype=dt).tobytes())
+    return arr
+
+
+def _seq_to_np(x: Sequence[float]) -> Any:
+    dt = _np_dtype()
+    if isinstance(x, array) and x.typecode == array_typecode():
+        return _np.frombuffer(x, dtype=dt)
+    return _np.asarray(x, dtype=dt)
+
+
 class NumpyScipySolver(LinearSolver):
     """LAPACK-backed Cholesky / LU solver using SciPy (or NumPy fallback)."""
 
@@ -95,7 +109,7 @@ class NumpyScipySolver(LinearSolver):
     def solve(self, rhs: Sequence[float]) -> array:
         if self._dim == 0:
             raise RuntimeError("NumpyScipySolver.solve called before factorize()")
-        b = _np.asarray(rhs, dtype=_np_dtype())
+        b = _seq_to_np(rhs)
         if _sp_linalg is not None:
             if self._is_cholesky:
                 sol = _sp_linalg.cho_solve(self._chol, b, check_finite=False)
@@ -108,7 +122,7 @@ class NumpyScipySolver(LinearSolver):
                 sol = _np.linalg.solve(low.T, y)
             else:
                 sol = _np.linalg.solve(self._mat, b)
-        return array(array_typecode(), sol.tolist())
+        return _np_to_real_array(sol)
 
 
 class NumpyOperator(MatrixOperator):
@@ -122,6 +136,28 @@ class NumpyOperator(MatrixOperator):
     def backend_name(self) -> str:
         return "scipy" if _sp_linalg is not None else "numpy"
 
+    def prepare_symmetric(self, sym_matrix: DenseMatrix) -> Any:
+        dt = _np_dtype()
+        return _np.frombuffer(sym_matrix.data, dtype=dt).reshape(sym_matrix.rows, sym_matrix.cols)
+
+    def symv_prepared(
+        self,
+        prepared: Any,
+        sym_matrix: DenseMatrix,
+        x: Sequence[float],
+        alpha: float = 1.0,
+        beta: float = 0.0,
+        y: Sequence[float] | None = None,
+    ) -> array:
+        if prepared is None:
+            return self.symv(sym_matrix, x, alpha=alpha, beta=beta, y=y)
+        dt = _np_dtype()
+        xv = _seq_to_np(x)
+        res = dt(alpha) * (prepared @ xv)
+        if beta != 0.0 and y is not None:
+            res = res + dt(beta) * _seq_to_np(y)
+        return _np_to_real_array(res)
+
     def gemv(
         self,
         matrix: DenseMatrix,
@@ -132,8 +168,8 @@ class NumpyOperator(MatrixOperator):
     ) -> array:
         dt = _np_dtype()
         a = _np.frombuffer(matrix.data, dtype=dt).reshape(matrix.rows, matrix.cols)
-        xv = _np.asarray(x, dtype=dt)
+        xv = _seq_to_np(x)
         res = dt(alpha) * (a @ xv)
         if beta != 0.0 and y is not None:
-            res = res + dt(beta) * _np.asarray(y, dtype=dt)
-        return array(array_typecode(), res.tolist())
+            res = res + dt(beta) * _seq_to_np(y)
+        return _np_to_real_array(res)

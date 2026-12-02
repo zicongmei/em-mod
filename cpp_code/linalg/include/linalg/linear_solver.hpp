@@ -41,6 +41,13 @@ class LinearSolver {
 // Abstract interface for dense matrix-vector operations (y = alpha * A * x + beta * y).
 class MatrixOperator {
   public:
+    // Optional opaque handle for device-resident / pre-packed symmetric matrices
+    // reused across many symv calls (e.g., alpha/beta on GPU VRAM).
+    class PreparedMatrix {
+      public:
+        virtual ~PreparedMatrix() = default;
+    };
+
     virtual ~MatrixOperator() = default;
 
     virtual std::string backend_name() const = 0;
@@ -56,6 +63,22 @@ class MatrixOperator {
                       std::vector<Real>& y,
                       Real alpha = Real{1},
                       Real beta = Real{0}) const = 0;
+
+    // Optional hook to pre-upload/prepare a symmetric matrix once. Default
+    // returns nullptr so existing CPU/LAPACK/custom operators need no changes.
+    virtual std::unique_ptr<PreparedMatrix> prepare_symmetric(
+        const DenseMatrix<Real>& /*sym_matrix*/) const {
+        return nullptr;
+    }
+
+    virtual void symv_prepared(const PreparedMatrix& /*prepared*/,
+                               const DenseMatrix<Real>& fallback_matrix,
+                               const std::vector<Real>& x,
+                               std::vector<Real>& y,
+                               Real alpha = Real{1},
+                               Real beta = Real{0}) const {
+        symv(fallback_matrix, x, y, alpha, beta);
+    }
 };
 
 // Factory and extensibility registry so users can pick built-in backends

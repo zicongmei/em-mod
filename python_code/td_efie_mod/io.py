@@ -83,8 +83,11 @@ class JobConfig:
 
         cfg = cls()
         q_far = cfg.solver_options.quadrature.tri_far_points
+        q_mid = cfg.solver_options.quadrature.tri_mid_points
         q_near = cfg.solver_options.quadrature.tri_near_points
         q_self = cfg.solver_options.quadrature.tri_self_points
+        near_ratio = cfg.solver_options.quadrature.near_distance_ratio
+        mid_ratio = cfg.solver_options.quadrature.mid_distance_ratio
         q_wire_far = cfg.solver_options.quadrature.wire_far_order
         q_wire_near = cfg.solver_options.quadrature.wire_near_order
         q_junc = cfg.solver_options.quadrature.junction_radial_order
@@ -140,10 +143,16 @@ class JobConfig:
                 cfg.solver_options.verbose = _parse_bool(val)
             elif key == "quad_tri_far":
                 q_far = int(val)
+            elif key == "quad_tri_mid":
+                q_mid = int(val)
             elif key == "quad_tri_near":
                 q_near = int(val)
             elif key == "quad_tri_self":
                 q_self = int(val)
+            elif key == "near_ratio":
+                near_ratio = float(val)
+            elif key == "mid_ratio":
+                mid_ratio = float(val)
             elif key == "quad_wire_far":
                 q_wire_far = int(val)
             elif key == "quad_wire_near":
@@ -164,9 +173,12 @@ class JobConfig:
                 cfg.out_n_times = int(val)
 
         cfg.solver_options.quadrature = QuadratureOptions(
-            tri_far_points=q_far,
             tri_near_points=q_near,
+            tri_mid_points=q_mid,
+            tri_far_points=q_far,
             tri_self_points=q_self,
+            near_distance_ratio=near_ratio,
+            mid_distance_ratio=mid_ratio,
             wire_far_order=q_wire_far,
             wire_near_order=q_wire_near,
             junction_radial_order=q_junc,

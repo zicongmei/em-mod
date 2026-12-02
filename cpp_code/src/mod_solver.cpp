@@ -1,5 +1,6 @@
 #include "mod_em/mod_solver.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -114,6 +115,7 @@ BasisWeightsResult TdEfieModSolver::solve(const ExcitationSource& source) const 
     }
 
     // 1. Assemble time-invariant instantaneous matrices alpha and beta [Eqs. (3.13a)-(3.13b)].
+    const auto t_asm0 = std::chrono::steady_clock::now();
     linalg::DenseMatrix<Real> alpha, beta;
     engine.assemble_static_matrices(alpha, beta);
 
@@ -129,8 +131,11 @@ BasisWeightsResult TdEfieModSolver::solve(const ExcitationSource& source) const 
             z_mat(r, c) = static_cast<Real>(val);
         }
     }
+    const double t_assemble =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t_asm0).count();
 
-    // 3. Acquire swappable linear solver backend & factorize Z once.
+    // 3. Acquire swappable linear solver backend, factorize Z once, and prepare alpha/beta.
+    const auto t_fac0 = std::chrono::steady_clock::now();
     std::unique_ptr<linalg::LinearSolver> owned_solver;
     std::unique_ptr<linalg::MatrixOperator> owned_op;
     linalg::LinearSolver* solver = custom_solver_.get();
@@ -144,17 +149,30 @@ BasisWeightsResult TdEfieModSolver::solve(const ExcitationSource& source) const 
     }
 
     solver->factorize(z_mat, linalg::SymmetryHint::SymmetricPositiveDefinite);
+    auto prep_alpha = mat_op->prepare_symmetric(alpha);
+    auto prep_beta = mat_op->prepare_symmetric(beta);
+    const double t_factorize =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t_fac0).count();
 
-    // 4. Assemble Laguerre-tested incident excitation V(m, i) [Eq. (3.15)].
+    // 4. Assemble Laguerre-tested incident excitation V(m, i) [Eq. (3.15)] using c_code orders.
+    const auto t_omg0 = std::chrono::steady_clock::now();
     const linalg::DenseMatrix<Real> v_rhs = source.assemble_tested_laguerre(
-        space_, temporal, options_.quadrature.tri_far_points, options_.quadrature.wire_quad_order);
+        space_, temporal, options_.quadrature.tri_mid_points, options_.quadrature.wire_near_order);
+    const double t_omega =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t_omg0).count();
 
     // 5. Improved Marching-on-in-Degree loop for i = 0 .. I [Mei 2011 Eqs. 14-17; Ch. 3 Eqs. 3.16-3.24].
+    const auto t_mar0 = std::chrono::steady_clock::now();
     BasisWeightsResult result(n, max_deg, s, solver->backend_name(), solver->used_cholesky());
+
+    const bool use_cuda_march = (solver->backend_name() == "cuda");
+    auto tri_march = engine.create_triangle_march_state(max_deg, use_cuda_march);
 
     // Store recombined history e_{n,j} and d_{n,j} in double for maximum marching stability.
     std::vector<double> e_hist(n * n_deg, 0.0);
     std::vector<double> d_hist(n * n_deg, 0.0);
+    std::vector<double> e_cur(n, 0.0);
+    std::vector<double> d_cur(n, 0.0);
     std::vector<Real> e_past_vec(n, Real{0});
     std::vector<Real> d_past_vec(n, Real{0});
     std::vector<Real> alpha_e(n, Real{0});
@@ -175,9 +193,25 @@ BasisWeightsResult TdEfieModSolver::solve(const ExcitationSource& source) const 
         }
 
         if (i >= 1) {
-            mat_op->symv(alpha, e_past_vec, alpha_e, Real{1}, Real{0});
-            mat_op->symv(beta, d_past_vec, beta_d, Real{1}, Real{0});
-            engine.evaluate_fused_history(i, e_hist, d_hist, n_deg, hist_a, hist_b);
+            if (prep_alpha) {
+                mat_op->symv_prepared(*prep_alpha, alpha, e_past_vec, alpha_e, Real{1}, Real{0});
+            } else {
+                mat_op->symv(alpha, e_past_vec, alpha_e, Real{1}, Real{0});
+            }
+            if (prep_beta) {
+                mat_op->symv_prepared(*prep_beta, beta, d_past_vec, beta_d, Real{1}, Real{0});
+            } else {
+                mat_op->symv(beta, d_past_vec, beta_d, Real{1}, Real{0});
+            }
+
+            if (tri_march) {
+                std::fill(hist_a.begin(), hist_a.end(), 0.0);
+                std::fill(hist_b.begin(), hist_b.end(), 0.0);
+                tri_march->accumulate_degree(i, hist_a, hist_b);
+                engine.accumulate_non_tri_history(i, e_hist, d_hist, n_deg, hist_a, hist_b);
+            } else {
+                engine.evaluate_fused_history(i, e_hist, d_hist, n_deg, hist_a, hist_b);
+            }
         } else {
             std::fill(alpha_e.begin(), alpha_e.end(), Real{0});
             std::fill(beta_d.begin(), beta_d.end(), Real{0});
@@ -199,10 +233,29 @@ BasisWeightsResult TdEfieModSolver::solve(const ExcitationSource& source) const 
         // Store u_{m, i} and finalize e_{m, i}, d_{m, i} for subsequent degrees
         for (std::size_t m = 0; m < n; ++m) {
             const double u_mi = static_cast<double>(gamma[m]);
+            const double emi = static_cast<double>(e_past_vec[m]) + u_mi;
+            const double dmi = static_cast<double>(d_past_vec[m]) + u_mi;
             result.weight(m, i) = gamma[m];
-            e_hist[m * n_deg + i] = static_cast<double>(e_past_vec[m]) + u_mi;
-            d_hist[m * n_deg + i] = static_cast<double>(d_past_vec[m]) + u_mi;
+            e_hist[m * n_deg + i] = emi;
+            d_hist[m * n_deg + i] = dmi;
+            e_cur[m] = emi;
+            d_cur[m] = dmi;
         }
+        if (tri_march) {
+            tri_march->push_degree(i, e_cur, d_cur);
+        }
+    }
+    const double t_march =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t_mar0).count();
+
+    if (options_.verbose) {
+        std::cout << "[em_mod_cpp] timing (s): assemble_Z=" << t_assemble
+                  << ", factorize=" << t_factorize
+                  << ", omega=" << t_omega
+                  << ", march=" << t_march
+                  << " (tri_march="
+                  << (tri_march ? (tri_march->using_cuda() ? "cuda" : "cpu_simd") : "fallback")
+                  << ")\n";
     }
 
     return result;
@@ -237,7 +290,7 @@ BasisWeightsResult TdEfieModSolver::solve_direct_reference(const ExcitationSourc
     solver->factorize(z_mat, linalg::SymmetryHint::SymmetricPositiveDefinite);
 
     const linalg::DenseMatrix<Real> v_rhs = source.assemble_tested_laguerre(
-        space_, temporal, options_.quadrature.tri_far_points, options_.quadrature.wire_quad_order);
+        space_, temporal, options_.quadrature.tri_mid_points, options_.quadrature.wire_near_order);
 
     // Precompute explicit per-lag matrices A^{(k)}, B^{(k)} for k = 1 .. max_deg [Eq. (3.18)].
     std::vector<linalg::DenseMatrix<Real>> a_lags(max_deg), b_lags(max_deg);

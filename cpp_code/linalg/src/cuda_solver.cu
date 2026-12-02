@@ -108,6 +108,7 @@ struct CudaLinearSolver::Impl {
     cusolverDnHandle_t handle = nullptr;
     Real* d_factors = nullptr;
     Real* d_work = nullptr;
+    Real* d_b = nullptr;
     int* d_ipiv = nullptr;
     int* d_info = nullptr;
     int lwork = 0;
@@ -124,10 +125,12 @@ struct CudaLinearSolver::Impl {
     void release_buffers() {
         if (d_factors) cudaFree(d_factors);
         if (d_work) cudaFree(d_work);
+        if (d_b) cudaFree(d_b);
         if (d_ipiv) cudaFree(d_ipiv);
         if (d_info) cudaFree(d_info);
         d_factors = nullptr;
         d_work = nullptr;
+        d_b = nullptr;
         d_ipiv = nullptr;
         d_info = nullptr;
         lwork = 0;
@@ -147,6 +150,7 @@ void CudaLinearSolver::factorize(const DenseMatrix<Real>& matrix, SymmetryHint h
     std::vector<Real> col_major = matrix.to_column_major();
 
     check_cuda(cudaMalloc(&impl_->d_factors, dim_ * dim_ * sizeof(Real)), "cudaMalloc d_factors");
+    check_cuda(cudaMalloc(&impl_->d_b, dim_ * sizeof(Real)), "cudaMalloc d_b");
     check_cuda(cudaMalloc(&impl_->d_info, sizeof(int)), "cudaMalloc d_info");
 
     int host_info = 0;
@@ -207,8 +211,7 @@ void CudaLinearSolver::solve_in_place(std::vector<Real>& rhs_and_sol) const {
     }
 
     const int n = static_cast<int>(dim_);
-    Real* d_b = nullptr;
-    check_cuda(cudaMalloc(&d_b, dim_ * sizeof(Real)), "cudaMalloc d_b");
+    Real* d_b = impl_->d_b;
     check_cuda(cudaMemcpy(d_b, rhs_and_sol.data(), dim_ * sizeof(Real), cudaMemcpyHostToDevice),
                "cudaMemcpy rhs H2D");
     if (is_cholesky_) {
@@ -222,7 +225,6 @@ void CudaLinearSolver::solve_in_place(std::vector<Real>& rhs_and_sol) const {
     }
     check_cuda(cudaMemcpy(rhs_and_sol.data(), d_b, dim_ * sizeof(Real), cudaMemcpyDeviceToHost),
                "cudaMemcpy sol D2H");
-    cudaFree(d_b);
 }
 
 struct CudaMatrixOperator::Impl {
@@ -280,6 +282,68 @@ void CudaMatrixOperator::symv(const DenseMatrix<Real>& sym_matrix,
                               Real alpha,
                               Real beta) const {
     gemv(sym_matrix, x, y, alpha, beta);
+}
+
+namespace {
+
+struct CudaPreparedMatrix final : public MatrixOperator::PreparedMatrix {
+    std::size_t n = 0;
+    Real* d_a = nullptr;
+    Real* d_x = nullptr;
+    Real* d_y = nullptr;
+
+    ~CudaPreparedMatrix() override {
+        if (d_a) cudaFree(d_a);
+        if (d_x) cudaFree(d_x);
+        if (d_y) cudaFree(d_y);
+    }
+};
+
+}  // namespace
+
+std::unique_ptr<MatrixOperator::PreparedMatrix> CudaMatrixOperator::prepare_symmetric(
+    const DenseMatrix<Real>& sym_matrix) const {
+    if (!sym_matrix.is_square() || sym_matrix.empty()) {
+        return nullptr;
+    }
+    auto prep = std::make_unique<CudaPreparedMatrix>();
+    prep->n = sym_matrix.rows();
+    const std::size_t bytes = prep->n * prep->n * sizeof(Real);
+    check_cuda(cudaMalloc(&prep->d_a, bytes), "cudaMalloc prepared d_a");
+    check_cuda(cudaMalloc(&prep->d_x, prep->n * sizeof(Real)), "cudaMalloc prepared d_x");
+    check_cuda(cudaMalloc(&prep->d_y, prep->n * sizeof(Real)), "cudaMalloc prepared d_y");
+    check_cuda(cudaMemcpy(prep->d_a, sym_matrix.data(), bytes, cudaMemcpyHostToDevice),
+               "cudaMemcpy prepared d_a H2D");
+    return prep;
+}
+
+void CudaMatrixOperator::symv_prepared(const PreparedMatrix& prepared,
+                                       const DenseMatrix<Real>& fallback_matrix,
+                                       const std::vector<Real>& x,
+                                       std::vector<Real>& y,
+                                       Real alpha,
+                                       Real beta) const {
+    const auto* cp = dynamic_cast<const CudaPreparedMatrix*>(&prepared);
+    if (!cp || cp->n != x.size()) {
+        symv(fallback_matrix, x, y, alpha, beta);
+        return;
+    }
+    if (y.size() != cp->n) {
+        y.assign(cp->n, Real{0});
+    }
+    const int n = static_cast<int>(cp->n);
+    check_cuda(cudaMemcpy(cp->d_x, x.data(), cp->n * sizeof(Real), cudaMemcpyHostToDevice),
+               "cudaMemcpy prepared d_x");
+    if (beta != Real{0}) {
+        check_cuda(cudaMemcpy(cp->d_y, y.data(), cp->n * sizeof(Real), cudaMemcpyHostToDevice),
+                   "cudaMemcpy prepared d_y");
+    }
+    // Symmetric matrix: row-major == col-major, so OP_N / OP_T are identical.
+    check_cublas(call_gemv(impl_->handle, CUBLAS_OP_N, n, n,
+                           &alpha, cp->d_a, n, cp->d_x, 1, &beta, cp->d_y, 1),
+                 "cublas symv_prepared");
+    check_cuda(cudaMemcpy(y.data(), cp->d_y, cp->n * sizeof(Real), cudaMemcpyDeviceToHost),
+               "cudaMemcpy prepared d_y D2H");
 }
 
 }  // namespace linalg

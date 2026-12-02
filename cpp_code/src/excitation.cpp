@@ -301,6 +301,9 @@ linalg::DenseMatrix<Real> PlaneWaveSource::assemble_tested_laguerre(
     std::vector<double> v_acc(n_bases * n_deg, 0.0);
 
     // 1. Triangle patches -> RWG bases
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 8) if (mesh.num_triangles() >= 16)
+#endif
     for (std::size_t tid = 0; tid < mesh.num_triangles(); ++tid) {
         const auto& rwgs = space.rwgs_on_triangle(tid);
         if (rwgs.empty()) continue;
@@ -313,6 +316,9 @@ linalg::DenseMatrix<Real> PlaneWaveSource::assemble_tested_laguerre(
                 const auto& rwg = space.as_rwg(ref.basis_id);
                 const double f_dot_e0 = dot(rwg.eval(r, ref.is_plus), e0_) * w_area;
                 for (std::size_t i = 0; i < n_deg; ++i) {
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
                     v_acc[ref.basis_id * n_deg + i] += f_dot_e0 * lag_proj[i];
                 }
             }

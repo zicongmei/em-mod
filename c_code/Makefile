@@ -1,7 +1,9 @@
 CC         ?= gcc
+NVCC       ?= nvcc
 AR         ?= ar
 USE_OPENMP ?= 1
 USE_CUDA   ?= 0
+USE_NATIVE ?= 1
 
 # Optional CLI override: PRECISION=float or PRECISION=double.
 # When omitted, precision is controlled solely by EM_USE_FLOAT in
@@ -19,17 +21,27 @@ ifdef PRECISION
 endif
 
 CFLAGS   ?= -std=c11 -O3 -Wall -Wextra -Wpedantic
+ifeq ($(USE_NATIVE),1)
+  override CFLAGS += -march=native
+endif
 override CFLAGS += -Iinclude -I$(LINSOLVE_DIR)/include
 LDFLAGS  ?=
 
+PREC_FLAGS :=
 ifdef PRECISION
   ifeq ($(PRECISION),float)
-    override CFLAGS += -DEM_USE_FLOAT=1
+    PREC_FLAGS := -DEM_USE_FLOAT=1
   else ifeq ($(PRECISION),double)
-    override CFLAGS += -DEM_USE_FLOAT=0
+    PREC_FLAGS := -DEM_USE_FLOAT=0
   else
     $(error Unsupported PRECISION='$(PRECISION)'; use 'float' or 'double')
   endif
+endif
+override CFLAGS += $(PREC_FLAGS)
+
+ifeq ($(USE_CUDA),1)
+  override CFLAGS += -DEM_ENABLE_CUDA
+  NVCCFLAGS := -O3 -Iinclude -I$(LINSOLVE_DIR)/include $(PREC_FLAGS) -DEM_ENABLE_CUDA
 endif
 
 ifeq ($(USE_OPENMP),1)
@@ -56,6 +68,9 @@ CORE_SRCS := \
 	src/io_weights.c
 
 CORE_OBJS := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(CORE_SRCS))
+ifeq ($(USE_CUDA),1)
+  CORE_OBJS += $(BUILD_DIR)/march_cuda.o
+endif
 
 TEST_BINS := \
 	$(BUILD_DIR)/test_math \
@@ -77,6 +92,9 @@ $(BUILD_DIR):
 
 $(BUILD_DIR)/%.o: src/%.c $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/march_cuda.o: src/march_cuda.cu $(HEADERS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(LIB_EM): $(CORE_OBJS)
 	$(AR) rcs $@ $^

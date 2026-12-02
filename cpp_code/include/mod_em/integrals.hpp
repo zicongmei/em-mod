@@ -1,6 +1,9 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -72,22 +75,95 @@ class JunctionRayKernel {
 
 // Quadrature configuration controlling spatial accuracy (Appendix D recommends
 // increased quadrature order for closely spaced patches and high Laguerre degrees).
+// Defaults match c_code's 3-tier triangle (16/7/3) and 2-tier wire (12/4) rules.
 struct QuadratureOptions {
-    std::size_t tri_far_points = 7;
     std::size_t tri_near_points = 16;
+    std::size_t tri_mid_points = 7;
+    std::size_t tri_far_points = 3;
     std::size_t tri_self_points = 16;
-    double near_distance_ratio = 2.0;  // Use near quadrature when dist < ratio * max(diam_p, diam_q)
-    std::size_t wire_quad_order = 6;
-    std::size_t wire_near_order = 10;
+    double near_distance_ratio = 2.0;  // Tier 0 (near): dist < near_ratio * max(diam_p, diam_q)
+    double mid_distance_ratio = 5.0;   // Tier 1 (mid): near <= dist < mid_ratio * h; Tier 2 (far): >= mid
+    std::size_t wire_quad_order = 4;
+    std::size_t wire_near_order = 12;
     std::size_t junction_radial_order = 8;
     std::size_t junction_angle_order = 8;
 };
+
+class CudaTriangleMarcher;
 
 // Computes static-like instantaneous Galerkin matrices alpha & beta [Eqs. (3.13a)-(3.13b)]
 // and fused retarded Green's history contractions [Eqs. (3.19)-(3.24)] across all
 // RWG, thin-wire, and connected wire-to-surface junction interactions.
 class GalerkinInteractionEngine {
   public:
+    // Persistent element-level triangle-triangle marching accelerator supporting
+    // both zero-gather 8-obs x 1-src SIMD on CPU and 3-tier fused CUDA kernels on GPU.
+    class TriangleMarchState {
+      public:
+        TriangleMarchState(const GalerkinInteractionEngine& engine,
+                           std::size_t max_degree,
+                           bool use_cuda);
+        ~TriangleMarchState();
+
+        TriangleMarchState(const TriangleMarchState&) = delete;
+        TriangleMarchState& operator=(const TriangleMarchState&) = delete;
+
+        bool using_cuda() const noexcept {
+#ifdef LINALG_HAVE_CUDA
+            return cuda_marcher_ != nullptr;
+#else
+            return false;
+#endif
+        }
+
+        // Populate element-level source history slices E_tri, D_tri for solved degree j.
+        void push_degree(std::size_t deg_j,
+                         const std::vector<double>& e_cur,
+                         const std::vector<double>& d_cur);
+
+        // Accumulate triangle-triangle retarded history into hist_a_out, hist_b_out at degree i >= 1.
+        void accumulate_degree(std::size_t deg_i,
+                               std::vector<double>& hist_a_out,
+                               std::vector<double>& hist_b_out) const;
+
+      private:
+        const GalerkinInteractionEngine& engine_;
+        std::size_t num_tris_ = 0;
+        std::size_t max_degree_ = 0;
+        std::size_t deg_count_ = 0;
+        Real scale_s_ = Real{0};
+        Real far_ratio_ = Real{5};
+
+        std::array<int, 3> n_pts_ = {0, 0, 0};
+        std::array<std::size_t, 3> q_total_ = {0, 0, 0};
+        std::array<std::vector<Real>, 3> pos_x_;
+        std::array<std::vector<Real>, 3> pos_y_;
+        std::array<std::vector<Real>, 3> pos_z_;
+        std::array<std::vector<Real>, 3> aw_;
+
+        std::vector<Real> tri_cx_, tri_cy_, tri_cz_, tri_h_;
+        std::vector<std::uint8_t> tri_has_rwg_;
+
+        std::vector<std::uint32_t> near_ptr_, near_idx_;
+        std::vector<std::uint32_t> mid_ptr_, mid_idx_;
+
+        std::vector<Real> inv_k_, c1_k_, c2_k_;
+
+        // Element-major (degree-contiguous) SoA history:
+        //   Ex[tier][pt * deg_count + j], D[tri * deg_count + j]
+        std::array<std::vector<Real>, 3> ex_, ey_, ez_;
+        std::vector<Real> d_tri_;
+
+        // Scratch buffers for far-tier CPU output / CUDA D2H & H2D staging
+        mutable std::vector<Real> far_wx_, far_wy_, far_wz_, far_s_;
+#ifdef LINALG_HAVE_CUDA
+        std::array<std::vector<Real>, 3> slice_ex_, slice_ey_, slice_ez_;
+        std::vector<Real> slice_d_;
+        mutable std::array<std::vector<Real>, 3> gpu_wx_, gpu_wy_, gpu_wz_, gpu_s_;
+        std::unique_ptr<CudaTriangleMarcher> cuda_marcher_;
+#endif
+    };
+
     GalerkinInteractionEngine(const BasisSpace& space,
                               const ThreeTermLaguerreBasis& temporal,
                               QuadratureOptions quad_opts = QuadratureOptions{});
@@ -96,6 +172,19 @@ class GalerkinInteractionEngine {
     // exact singularity extraction (Appendix B).
     void assemble_static_matrices(linalg::DenseMatrix<Real>& alpha_out,
                                   linalg::DenseMatrix<Real>& beta_out) const;
+
+    // Create persistent accelerated triangle-triangle marching state (CPU SIMD or CUDA).
+    std::unique_ptr<TriangleMarchState> create_triangle_march_state(std::size_t max_degree,
+                                                                    bool use_cuda) const;
+
+    // Evaluate non-triangle (wire-wire, tri-wire, junction) fused retarded history into
+    // hist_a_out, hist_b_out (additive, does not zero outputs).
+    void accumulate_non_tri_history(std::size_t degree_i,
+                                    const std::vector<double>& e_hist,
+                                    const std::vector<double>& d_hist,
+                                    std::size_t hist_stride,
+                                    std::vector<double>& hist_a_out,
+                                    std::vector<double>& hist_b_out) const;
 
     // Evaluate fused retarded history vectors at degree i >= 1 [Mei 2011 Eqs. (14)-(17),
     // Dissertation Eqs. (3.19)-(3.24)]:
@@ -121,6 +210,7 @@ class GalerkinInteractionEngine {
     QuadratureOptions opts_;
 
     TriangleQuadratureRule tri_far_;
+    TriangleQuadratureRule tri_mid_;
     TriangleQuadratureRule tri_near_;
     TriangleQuadratureRule tri_self_;
     GaussLegendreRule wire_far_;
@@ -145,6 +235,7 @@ class GalerkinInteractionEngine {
     };
 
     std::vector<TriQuadCache> tri_far_cache_;
+    std::vector<TriQuadCache> tri_mid_cache_;
     std::vector<TriQuadCache> tri_near_cache_;
     std::vector<TriQuadCache> tri_self_cache_;
     std::vector<WireQuadCache> wire_far_cache_;
@@ -152,9 +243,12 @@ class GalerkinInteractionEngine {
     std::vector<std::vector<JunctionFanSample>> junction_fan_cache_;
 
     void build_quadrature_caches();
+    int classify_tri_pair(std::size_t p, std::size_t q) const noexcept;
+    int classify_tri_wire(std::size_t tri_id, std::size_t wire_id) const noexcept;
     bool triangles_are_near(std::size_t p, std::size_t q) const noexcept;
     bool wires_are_near(std::size_t p, std::size_t q) const noexcept;
     bool tri_wire_are_near(std::size_t tri_id, std::size_t wire_id) const noexcept;
+    const TriQuadCache& tri_cache_for_tier(int tier, std::size_t tri_id) const noexcept;
 
     // Static assembly sub-blocks
     void assemble_tri_tri_static(std::vector<double>& alpha, std::vector<double>& beta) const;

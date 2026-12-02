@@ -4,25 +4,31 @@ NVCC ?= nvcc
 USE_OPENMP ?= 1
 USE_LAPACK ?= 1
 USE_CUDA ?= 0
+USE_NATIVE ?= 1
 
 BUILD_DIR := build
 OBJ_DIR := $(BUILD_DIR)/obj
 
 BASE_CXXFLAGS := -std=c++17 -O3 -Wall -Wextra -Wpedantic -Iinclude -Ilinalg/include
+ifeq ($(USE_NATIVE),1)
+  BASE_CXXFLAGS += -march=native
+endif
 LDFLAGS :=
 LDLIBS := -lm
 
 # Precision override: only inject -DLINALG_USE_FLOAT when PRECISION is explicitly passed on CLI,
 # so editing linalg/include/linalg/precision.hpp directly works out-of-the-box.
+PREC_FLAGS :=
 ifdef PRECISION
   ifeq ($(PRECISION),float)
-    BASE_CXXFLAGS += -DLINALG_USE_FLOAT=1
+    PREC_FLAGS := -DLINALG_USE_FLOAT=1
   else ifeq ($(PRECISION),double)
-    BASE_CXXFLAGS += -DLINALG_USE_FLOAT=0
+    PREC_FLAGS := -DLINALG_USE_FLOAT=0
   else
     $(error Invalid PRECISION='$(PRECISION)'; expected 'double' or 'float')
   endif
 endif
+BASE_CXXFLAGS += $(PREC_FLAGS)
 
 ifeq ($(USE_OPENMP),1)
   BASE_CXXFLAGS += -fopenmp
@@ -38,9 +44,11 @@ ifeq ($(USE_LAPACK),1)
   LDLIBS += -l:liblapack.so.3 -l:libblas.so.3
 endif
 
+CORE_CU_OBJS :=
 ifeq ($(USE_CUDA),1)
   BASE_CXXFLAGS += -DLINALG_HAVE_CUDA
   LINALG_CU_OBJS += $(OBJ_DIR)/linalg/src/cuda_solver.cu.o
+  CORE_CU_OBJS += $(OBJ_DIR)/src/march_cuda.cu.o
   LDLIBS += -lcusolver -lcublas -lcudart
 endif
 
@@ -57,7 +65,7 @@ CORE_SRCS := \
 	src/io.cpp
 
 LINALG_OBJS := $(patsubst %.cpp,$(OBJ_DIR)/%.o,$(LINALG_SRCS)) $(LINALG_CU_OBJS)
-CORE_OBJS := $(patsubst %.cpp,$(OBJ_DIR)/%.o,$(CORE_SRCS))
+CORE_OBJS := $(patsubst %.cpp,$(OBJ_DIR)/%.o,$(CORE_SRCS)) $(CORE_CU_OBJS)
 MAIN_OBJ := $(OBJ_DIR)/src/main.o
 
 LIB_LINALG := $(BUILD_DIR)/liblinalg.a
@@ -81,7 +89,7 @@ $(OBJ_DIR)/%.o: %.cpp
 
 $(OBJ_DIR)/%.cu.o: %.cu
 	@mkdir -p $(dir $@)
-	$(NVCC) -std=c++17 -O3 -Ilinalg/include -DLINALG_HAVE_CUDA -c $< -o $@
+	$(NVCC) -std=c++17 -O3 -Iinclude -Ilinalg/include -DLINALG_HAVE_CUDA $(PREC_FLAGS) -c $< -o $@
 
 $(LIB_LINALG): $(LINALG_OBJS)
 	@mkdir -p $(dir $@)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import time
 from typing import List, Optional, Sequence, Tuple
 
 from linalg import (
@@ -14,6 +15,7 @@ from linalg import (
     default_registry,
     real_vector,
 )
+from td_efie_mod.array_accelerator import ArrayModAccelerator, array_accelerator_available
 from td_efie_mod.basis import BasisSpace
 from td_efie_mod.constants import EPS0, MU0, real_bytes
 from td_efie_mod.excitation import ExcitationSource
@@ -61,9 +63,37 @@ class BasisWeights:
     def reconstruct_current_series(self, times: Sequence[float]) -> DenseMatrix:
         """Reconstruct N x M matrix of time-domain basis current weights I_n(t_k)."""
         nt = len(times)
-        series = DenseMatrix(self.num_bases, nt, 0.0)
         max_d = self.max_degree
         s = self.scale_s
+        try:
+            import numpy as _np
+            from linalg import is_single_precision
+            from td_efie_mod.array_accelerator import _dense_from_xp
+
+            dt = _np.float32 if is_single_precision() else _np.float64
+            u = _np.frombuffer(self.weights.data, dtype=dt).reshape(self.num_bases, max_d + 1).astype(_np.float64)
+            # Reindexed Eq. (3.4) weights: diff_u[:, k] = u[:, k] - u[:, k-2]
+            diff_u = u.copy()
+            if max_d >= 2:
+                diff_u[:, 2:] -= u[:, :-2]
+            u_prev = u[:, max_d - 1] if max_d >= 1 else _np.zeros(self.num_bases, dtype=_np.float64)
+            tail_u = 0.5 * (u_prev + u[:, max_d])
+
+            phi_mat = _np.zeros((max_d + 1, nt), dtype=_np.float64)
+            tail_phi_vec = _np.zeros(nt, dtype=_np.float64)
+            for it, t in enumerate(times):
+                if t < 0.0:
+                    continue
+                phi = ThreeTermLaguerreBasis.eval_phi_sequence(s * t, max_d + 2)
+                phi_mat[:, it] = phi[: max_d + 1]
+                tail_phi_vec[it] = phi[max_d + 1] + phi[max_d + 2]
+
+            res = 0.5 * s * (diff_u @ phi_mat - tail_u[:, None] * tail_phi_vec[None, :])
+            return _dense_from_xp(_np, res)
+        except ImportError:
+            pass
+
+        series = DenseMatrix(self.num_bases, nt, 0.0)
         for it, t in enumerate(times):
             if t < 0.0:
                 continue
@@ -119,36 +149,70 @@ class TdEfieModSolver:
 
         temporal = ThreeTermLaguerreBasis(s, max_deg)
         assembler = GalerkinAssembler(self.space, temporal, self.options.quadrature)
+        solver, mat_op = self._acquire_backend()
+
+        accel: Optional[ArrayModAccelerator] = None
+        if array_accelerator_available(solver.backend_name):
+            cand = ArrayModAccelerator(
+                self.space, temporal, assembler, solver.backend_name, max_deg
+            )
+            if cand.has_tris:
+                accel = cand
 
         if self.options.verbose:
             print(
                 f"[td_efie_mod] bases={n} (RWG={len(self.space.rwg_ids)}, "
                 f"WIRE={len(self.space.wire_ids)}, JUNCTION={len(self.space.junction_ids)}) "
-                f"max_degree={max_deg} scale_s={s:.6g} real_bytes={real_bytes()}"
+                f"max_degree={max_deg} scale_s={s:.6g} real_bytes={real_bytes()} "
+                f"backend={solver.backend_name} march_mode={accel.mode_name if accel else 'python'}"
             )
-
-        alpha, beta = assembler.assemble_static_matrices()
 
         coeff_a = 0.25 * s * s * MU0
         coeff_b = 1.0 / EPS0
-        z_mat = DenseMatrix(n, n, 0.0)
-        for r in range(n):
-            for c in range(n):
-                z_mat[r, c] = coeff_a * alpha[r, c] + coeff_b * beta[r, c]
 
-        solver, mat_op = self._acquire_backend()
+        t0 = time.perf_counter()
+        if accel is not None:
+            alpha, beta, z_mat = accel.assemble_static_matrices(coeff_a, coeff_b)
+        else:
+            alpha, beta = assembler.assemble_static_matrices()
+            z_mat = DenseMatrix(n, n, 0.0)
+            for r in range(n):
+                for c in range(n):
+                    z_mat[r, c] = coeff_a * alpha[r, c] + coeff_b * beta[r, c]
+        t_assemble = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
         solver.factorize(z_mat, SymmetryHint.SPD)
+        prep_alpha = mat_op.prepare_symmetric(alpha)
+        prep_beta = mat_op.prepare_symmetric(beta)
+        t_factorize = time.perf_counter() - t0
 
-        v_rhs = source.assemble_tested_laguerre(
-            self.space,
-            temporal,
-            tri_quad_points=self.options.quadrature.tri_far_points,
-            wire_quad_points=self.options.quadrature.wire_far_order,
-        )
+        t0 = time.perf_counter()
+        v_rhs: Optional[DenseMatrix] = None
+        if accel is not None:
+            v_rhs = accel.assemble_tested_laguerre(
+                source,
+                tri_quad_points=self.options.quadrature.tri_mid_points,
+                wire_quad_points=self.options.quadrature.wire_near_order,
+            )
+        if v_rhs is None:
+            v_rhs = source.assemble_tested_laguerre(
+                self.space,
+                temporal,
+                tri_quad_points=self.options.quadrature.tri_mid_points,
+                wire_quad_points=self.options.quadrature.wire_near_order,
+            )
+        t_omega = time.perf_counter() - t0
 
+        t0 = time.perf_counter()
         result = BasisWeights(n, max_deg, s, solver.backend_name, solver.used_cholesky)
-        e_hist: List[List[float]] = [[0.0] * n_deg for _ in range(n)]
-        d_hist: List[List[float]] = [[0.0] * n_deg for _ in range(n)]
+        need_scalar_hist = (
+            accel is None or bool(self.space.mesh.wires) or bool(self.space.junction_ids)
+        )
+        e_hist: List[List[float]] = [[0.0] * n_deg for _ in range(n)] if need_scalar_hist else []
+        d_hist: List[List[float]] = [[0.0] * n_deg for _ in range(n)] if need_scalar_hist else []
+        e_cur = [0.0] * n
+        d_cur = [0.0] * n
 
         for i in range(n_deg):
             e_past = real_vector(n, 0.0)
@@ -160,9 +224,21 @@ class TdEfieModSolver:
                 d_past[m] = u_im2 - 2.0 * u_im1
 
             if i >= 1:
-                alpha_e = mat_op.symv(alpha, e_past)
-                beta_d = mat_op.symv(beta, d_past)
-                hist_a, hist_b = assembler.evaluate_fused_history(i, e_hist, d_hist)
+                if prep_alpha is not None:
+                    alpha_e = mat_op.symv_prepared(prep_alpha, alpha, e_past)
+                else:
+                    alpha_e = mat_op.symv(alpha, e_past)
+                if prep_beta is not None:
+                    beta_d = mat_op.symv_prepared(prep_beta, beta, d_past)
+                else:
+                    beta_d = mat_op.symv(beta, d_past)
+
+                if accel is not None:
+                    hist_a, hist_b = accel.evaluate_tri_history(i)
+                    if need_scalar_hist:
+                        assembler.evaluate_non_tri_history(i, e_hist, d_hist, hist_a, hist_b)
+                else:
+                    hist_a, hist_b = assembler.evaluate_fused_history(i, e_hist, d_hist)
             else:
                 alpha_e = real_vector(n, 0.0)
                 beta_d = real_vector(n, 0.0)
@@ -177,9 +253,24 @@ class TdEfieModSolver:
 
             for m in range(n):
                 u_val = u_i[m]
+                em = e_past[m] + u_val
+                dm = d_past[m] + u_val
                 result.weights[m, i] = u_val
-                e_hist[m][i] = e_past[m] + u_val
-                d_hist[m][i] = d_past[m] + u_val
+                e_cur[m] = em
+                d_cur[m] = dm
+                if need_scalar_hist:
+                    e_hist[m][i] = em
+                    d_hist[m][i] = dm
+
+            if accel is not None and i < max_deg:
+                accel.push_degree(i, e_cur, d_cur)
+
+        t_march = time.perf_counter() - t0
+        if self.options.verbose:
+            print(
+                f"[td_efie_mod] timing (s): assemble_Z={t_assemble:.3f}, "
+                f"factorize={t_factorize:.3f}, omega={t_omega:.3f}, march={t_march:.3f}"
+            )
 
         return result
 
@@ -207,8 +298,8 @@ class TdEfieModSolver:
         v_rhs = source.assemble_tested_laguerre(
             self.space,
             temporal,
-            tri_quad_points=self.options.quadrature.tri_far_points,
-            wire_quad_points=self.options.quadrature.wire_far_order,
+            tri_quad_points=self.options.quadrature.tri_mid_points,
+            wire_quad_points=self.options.quadrature.wire_near_order,
         )
 
         a_lags = []

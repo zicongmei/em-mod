@@ -153,12 +153,14 @@ class JunctionRayPotential:
 
 @dataclass(frozen=True)
 class QuadratureOptions:
-    tri_far_points: int = 7
     tri_near_points: int = 16
+    tri_mid_points: int = 7
+    tri_far_points: int = 3
     tri_self_points: int = 16
     near_distance_ratio: float = 2.0
-    wire_far_order: int = 6
-    wire_near_order: int = 10
+    mid_distance_ratio: float = 5.0
+    wire_far_order: int = 4
+    wire_near_order: int = 12
     junction_radial_order: int = 8
     junction_angle_order: int = 8
 
@@ -215,6 +217,7 @@ class GalerkinAssembler:
         self.opts = quad if quad is not None else QuadratureOptions()
 
         self._tri_far_rule = TriangleQuadrature.create(self.opts.tri_far_points)
+        self._tri_mid_rule = TriangleQuadrature.create(self.opts.tri_mid_points)
         self._tri_near_rule = TriangleQuadrature.create(self.opts.tri_near_points)
         self._tri_self_rule = TriangleQuadrature.create(self.opts.tri_self_points)
         self._wire_far_rule = GaussLegendreRule(self.opts.wire_far_order)
@@ -249,6 +252,7 @@ class GalerkinAssembler:
             return out
 
         self._tri_far = build_tri_cache(self._tri_far_rule)
+        self._tri_mid = build_tri_cache(self._tri_mid_rule)
         self._tri_near = build_tri_cache(self._tri_near_rule)
         self._tri_self = build_tri_cache(self._tri_self_rule)
 
@@ -297,14 +301,39 @@ class GalerkinAssembler:
                         samples.append((r, f_dS.x * w, f_dS.y * w, f_dS.z * w, d_dS * w))
             self._junc_samples.append(samples)
 
-    def _tris_near(self, p: int, q: int) -> bool:
+    def _classify_tri_pair(self, p: int, q: int) -> int:
         if p == q:
-            return True
+            return 0
         tp = self.space.mesh.triangles[p]
         tq = self.space.mesh.triangles[q]
-        return tp.centroid.distance_to(tq.centroid) < self.opts.near_distance_ratio * max(
-            tp.diameter, tq.diameter
-        )
+        d = tp.centroid.distance_to(tq.centroid)
+        ref = max(tp.diameter, tq.diameter)
+        if d < self.opts.near_distance_ratio * ref:
+            return 0
+        if d < self.opts.mid_distance_ratio * ref:
+            return 1
+        return 2
+
+    def _classify_tri_wire(self, t: int, w: int) -> int:
+        tp = self.space.mesh.triangles[t]
+        wq = self.space.mesh.wires[w]
+        d = tp.centroid.distance_to(wq.midpoint)
+        ref = max(tp.diameter, wq.length)
+        if d < self.opts.near_distance_ratio * ref:
+            return 0
+        if d < self.opts.mid_distance_ratio * ref:
+            return 1
+        return 2
+
+    def _tri_cache_for_tier(self, tier: int, tri_id: int):
+        if tier == 0:
+            return self._tri_near[tri_id]
+        if tier == 1:
+            return self._tri_mid[tri_id]
+        return self._tri_far[tri_id]
+
+    def _tris_near(self, p: int, q: int) -> bool:
+        return self._classify_tri_pair(p, q) == 0
 
     def _wires_near(self, p: int, q: int) -> bool:
         if p == q:
@@ -316,11 +345,7 @@ class GalerkinAssembler:
         )
 
     def _tri_wire_near(self, t: int, w: int) -> bool:
-        tp = self.space.mesh.triangles[t]
-        wq = self.space.mesh.wires[w]
-        return tp.centroid.distance_to(wq.midpoint) < self.opts.near_distance_ratio * max(
-            tp.diameter, wq.length
-        )
+        return self._classify_tri_wire(t, w) == 0
 
     def _wire_endpoints(self, wid: int):
         seg = self.space.mesh.wires[wid]
@@ -378,9 +403,10 @@ class GalerkinAssembler:
                 rwgs_q = self.space.tri_to_rwgs[q]
                 if not rwgs_q:
                     continue
-                near = self._tris_near(p, q)
-                cp = self._tri_self[p] if p == q else (self._tri_near[p] if near else self._tri_far[p])
-                cq = self._tri_self[q] if p == q else (self._tri_near[q] if near else self._tri_far[q])
+                tier = self._classify_tri_pair(p, q)
+                near = (tier == 0)
+                cp = self._tri_self[p] if p == q else self._tri_cache_for_tier(tier, p)
+                cq = self._tri_self[q] if p == q else self._tri_cache_for_tier(tier, q)
                 tri_q = mesh.triangles[q]
                 nq = len(rwgs_q)
                 np_ = len(rwgs_p)
@@ -546,8 +572,9 @@ class GalerkinAssembler:
                 if not wrefs:
                     continue
                 wseg = mesh.wires[w]
-                near = self._tri_wire_near(t, w)
-                ct = self._tri_near[t] if near else self._tri_far[t]
+                tier = self._classify_tri_wire(t, w)
+                near = (tier == 0)
+                ct = self._tri_cache_for_tier(tier, t)
                 cw = self._wire_near[w] if near else self._wire_far[w]
                 a_w = wseg.radius
                 a_sq = a_w * a_w
@@ -813,27 +840,28 @@ class GalerkinAssembler:
     # Fused retarded Green's history evaluation [Mei 2011 Eqs. 14-17]
     # ------------------------------------------------------------------
 
-    def evaluate_fused_history(
+    def evaluate_non_tri_history(
         self,
         degree_i: int,
         e_hist: List[List[float]],
         d_hist: List[List[float]],
-    ) -> Tuple[List[float], List[float]]:
-        """Evaluate hist_A[m], hist_B[m] at degree i >= 1 using symmetric fused passes."""
-        n = len(self.space)
-        hist_a = [0.0] * n
-        hist_b = [0.0] * n
+        hist_a: List[float],
+        hist_b: List[float],
+    ) -> None:
+        """Add wire-wire, tri-wire, and junction retarded history into hist_a, hist_b."""
         if degree_i == 0:
-            return hist_a, hist_b
+            return
+        mesh = self.space.mesh
+        nt = len(mesh.triangles)
+        nw = len(mesh.wires)
+        jids = self.space.junction_ids
+        if nw == 0 and not jids:
+            return
 
         s_over_c = self.temporal.scale_s / C0
         small_r_pref = -self.temporal.scale_s / (FOUR_PI * C0)
         g_buf = [0.0] * degree_i
         im1 = degree_i - 1
-        mesh = self.space.mesh
-        nt = len(mesh.triangles)
-        nw = len(mesh.wires)
-        jids = self.space.junction_ids
 
         def contract(bid: int) -> Tuple[float, float]:
             er = e_hist[bid]
@@ -845,55 +873,6 @@ class GalerkinAssembler:
                 se += er[j] * gk
                 sd += dr[j] * gk
             return se, sd
-
-        # 1. Triangle x Triangle (symmetric unordered pairs p <= q halve Laguerre evaluations!)
-        for p in range(nt):
-            if not self.space.tri_to_rwgs[p]:
-                continue
-            for q in range(p, nt):
-                if not self.space.tri_to_rwgs[q]:
-                    continue
-                near = self._tris_near(p, q)
-                cp = self._tri_self[p] if p == q else (self._tri_near[p] if near else self._tri_far[p])
-                cq = self._tri_self[q] if p == q else (self._tri_near[q] if near else self._tri_far[q])
-                same = (p == q)
-
-                for r_p, _, bvals_p in cp:
-                    for r_q, _, bvals_q in cq:
-                        dx = r_p.x - r_q.x
-                        dy = r_p.y - r_q.y
-                        dz = r_p.z - r_q.z
-                        _eval_retarded_greens_fast(
-                            math.sqrt(dx * dx + dy * dy + dz * dz),
-                            degree_i,
-                            s_over_c,
-                            small_r_pref,
-                            g_buf,
-                        )
-                        # Contract source side q
-                        qvx = qvy = qvz = qdv = 0.0
-                        for bq in bvals_q:
-                            ke, kd = contract(bq[0])
-                            qvx += bq[1] * ke
-                            qvy += bq[2] * ke
-                            qvz += bq[3] * ke
-                            qdv += bq[4] * kd
-                        for bp in bvals_p:
-                            m = bp[0]
-                            hist_a[m] += bp[1] * qvx + bp[2] * qvy + bp[3] * qvz
-                            hist_b[m] += bp[4] * qdv
-                        if not same:
-                            pvx = pvy = pvz = pdv = 0.0
-                            for bp in bvals_p:
-                                ke, kd = contract(bp[0])
-                                pvx += bp[1] * ke
-                                pvy += bp[2] * ke
-                                pvz += bp[3] * ke
-                                pdv += bp[4] * kd
-                            for bq in bvals_q:
-                                k = bq[0]
-                                hist_a[k] += bq[1] * pvx + bq[2] * pvy + bq[3] * pvz
-                                hist_b[k] += bq[4] * pdv
 
         # 2. Wire x Wire (unordered p <= q)
         for p in range(nw):
@@ -953,8 +932,9 @@ class GalerkinAssembler:
             for w in range(nw):
                 if not self.space.wire_to_bases[w]:
                     continue
-                near = self._tri_wire_near(t, w)
-                ct = self._tri_near[t] if near else self._tri_far[t]
+                tier = self._classify_tri_wire(t, w)
+                near = (tier == 0)
+                ct = self._tri_cache_for_tier(tier, t)
                 cw = self._wire_near[w] if near else self._wire_far[w]
                 a_sq = mesh.wires[w].radius ** 2
 
@@ -1066,6 +1046,86 @@ class GalerkinAssembler:
                             hist_a[jq] += dot12 * ke_p
                             hist_b[jq] += d12 * kd_p
 
+    def evaluate_fused_history(
+        self,
+        degree_i: int,
+        e_hist: List[List[float]],
+        d_hist: List[List[float]],
+    ) -> Tuple[List[float], List[float]]:
+        """Evaluate hist_A[m], hist_B[m] at degree i >= 1 using symmetric fused passes."""
+        n = len(self.space)
+        hist_a = [0.0] * n
+        hist_b = [0.0] * n
+        if degree_i == 0:
+            return hist_a, hist_b
+
+        s_over_c = self.temporal.scale_s / C0
+        small_r_pref = -self.temporal.scale_s / (FOUR_PI * C0)
+        g_buf = [0.0] * degree_i
+        im1 = degree_i - 1
+        mesh = self.space.mesh
+        nt = len(mesh.triangles)
+
+        def contract(bid: int) -> Tuple[float, float]:
+            er = e_hist[bid]
+            dr = d_hist[bid]
+            se = 0.0
+            sd = 0.0
+            for j in range(degree_i):
+                gk = g_buf[im1 - j]
+                se += er[j] * gk
+                sd += dr[j] * gk
+            return se, sd
+
+        # 1. Triangle x Triangle (3-tier quadrature, symmetric unordered pairs p <= q)
+        for p in range(nt):
+            if not self.space.tri_to_rwgs[p]:
+                continue
+            for q in range(p, nt):
+                if not self.space.tri_to_rwgs[q]:
+                    continue
+                tier = self._classify_tri_pair(p, q)
+                cp = self._tri_self[p] if p == q else self._tri_cache_for_tier(tier, p)
+                cq = self._tri_self[q] if p == q else self._tri_cache_for_tier(tier, q)
+                same = (p == q)
+
+                for r_p, _, bvals_p in cp:
+                    for r_q, _, bvals_q in cq:
+                        dx = r_p.x - r_q.x
+                        dy = r_p.y - r_q.y
+                        dz = r_p.z - r_q.z
+                        _eval_retarded_greens_fast(
+                            math.sqrt(dx * dx + dy * dy + dz * dz),
+                            degree_i,
+                            s_over_c,
+                            small_r_pref,
+                            g_buf,
+                        )
+                        qvx = qvy = qvz = qdv = 0.0
+                        for bq in bvals_q:
+                            ke, kd = contract(bq[0])
+                            qvx += bq[1] * ke
+                            qvy += bq[2] * ke
+                            qvz += bq[3] * ke
+                            qdv += bq[4] * kd
+                        for bp in bvals_p:
+                            m = bp[0]
+                            hist_a[m] += bp[1] * qvx + bp[2] * qvy + bp[3] * qvz
+                            hist_b[m] += bp[4] * qdv
+                        if not same:
+                            pvx = pvy = pvz = pdv = 0.0
+                            for bp in bvals_p:
+                                ke, kd = contract(bp[0])
+                                pvx += bp[1] * ke
+                                pvy += bp[2] * ke
+                                pvz += bp[3] * ke
+                                pdv += bp[4] * kd
+                            for bq in bvals_q:
+                                k = bq[0]
+                                hist_a[k] += bq[1] * pvx + bq[2] * pvy + bq[3] * pvz
+                                hist_b[k] += bq[4] * pdv
+
+        self.evaluate_non_tri_history(degree_i, e_hist, d_hist, hist_a, hist_b)
         return hist_a, hist_b
 
     # ------------------------------------------------------------------
@@ -1098,9 +1158,10 @@ class GalerkinAssembler:
             for q in range(p, nt):
                 if not self.space.tri_to_rwgs[q]:
                     continue
-                near = self._tris_near(p, q)
-                cp = self._tri_self[p] if p == q else (self._tri_near[p] if near else self._tri_far[p])
-                cq = self._tri_self[q] if p == q else (self._tri_near[q] if near else self._tri_far[q])
+                tier = self._classify_tri_pair(p, q)
+                near = (tier == 0)
+                cp = self._tri_self[p] if p == q else self._tri_cache_for_tier(tier, p)
+                cq = self._tri_self[q] if p == q else self._tri_cache_for_tier(tier, q)
                 for r_p, _, bvals_p in cp:
                     for r_q, _, bvals_q in cq:
                         g = gk_at(r_p.distance_to(r_q))
@@ -1152,8 +1213,9 @@ class GalerkinAssembler:
             for w in range(nw):
                 if not self.space.wire_to_bases[w]:
                     continue
-                near = self._tri_wire_near(t, w)
-                ct = self._tri_near[t] if near else self._tri_far[t]
+                tier = self._classify_tri_wire(t, w)
+                near = (tier == 0)
+                ct = self._tri_cache_for_tier(tier, t)
                 cw = self._wire_near[w] if near else self._wire_far[w]
                 a_sq = mesh.wires[w].radius ** 2
                 for r_t, _, bvals_t in ct:

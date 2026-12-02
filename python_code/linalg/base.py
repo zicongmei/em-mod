@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from array import array
 from enum import Enum
-from typing import Callable, Dict, List, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Sequence, Tuple
 
 from linalg.matrix import DenseMatrix
 
@@ -75,6 +75,22 @@ class MatrixOperator(ABC):
     ) -> array:
         """Compute y = alpha * sym_matrix * x + beta * y for symmetric matrix."""
         return self.gemv(sym_matrix, x, alpha=alpha, beta=beta, y=y)
+
+    def prepare_symmetric(self, sym_matrix: DenseMatrix) -> Any:
+        """Optional hook to cache a symmetric matrix on the backend device (e.g. GPU VRAM)."""
+        return None
+
+    def symv_prepared(
+        self,
+        prepared: Any,
+        sym_matrix: DenseMatrix,
+        x: Sequence[float],
+        alpha: float = 1.0,
+        beta: float = 0.0,
+        y: Sequence[float] | None = None,
+    ) -> array:
+        """Compute y = alpha * A * x + beta * y using a prepared symmetric matrix handle."""
+        return self.symv(sym_matrix, x, alpha=alpha, beta=beta, y=y)
 
 
 class BackendRegistry:
