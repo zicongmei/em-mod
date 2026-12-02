@@ -47,6 +47,57 @@ const char *hob_dist_backend_name(const hob_dist_ctx_t *ctx);
 
 void hob_dist_destroy(hob_dist_ctx_t *ctx);
 
+/*
+ * Multi-VM GPU Out-of-Core Left-Looking Slab LU Context (1 x nranks grid).
+ *
+ * Each slab A_k (N x B_k) is distributed 1 x nranks with block size `nb` so
+ * sub-panel t of width <= nb belongs wholly to rank (t % nranks) on its local
+ * disk, while every rank holds full column height N of its local slab columns
+ * (enabling 100% local cuBLAS TRSM + GEMM updates with zero network traffic).
+ */
+typedef struct hob_dist_ooc_ctx hob_dist_ooc_ctx_t;
+
+size_t hob_dist_ooc_numroc(size_t n, size_t nb, int rank, int nranks);
+
+int hob_dist_ooc_create(size_t N, size_t max_slab_cols, size_t nb, int verbose,
+                        hob_dist_ooc_ctx_t **out_ctx);
+
+int hob_dist_ooc_upload_slab(hob_dist_ooc_ctx_t *ctx,
+                             const em_cplx_t *h_slab_loc,
+                             size_t loc_cols);
+
+int hob_dist_ooc_apply_pivots(hob_dist_ooc_ctx_t *ctx,
+                              size_t loc_cols,
+                              size_t col_offset,
+                              size_t n_pivs,
+                              const int64_t *h_ipiv_1based);
+
+int hob_dist_ooc_update_panel(hob_dist_ooc_ctx_t *ctx,
+                              size_t loc_cols,
+                              size_t g_col0,
+                              size_t w,
+                              int owner_rank,
+                              const em_cplx_t *h_panel_owner);
+
+int hob_dist_ooc_factor_panel(hob_dist_ooc_ctx_t *ctx,
+                              size_t col_offset,
+                              size_t slab_cols,
+                              size_t loc_cols,
+                              int64_t *h_ipiv_out);
+
+int hob_dist_ooc_download_slab(hob_dist_ooc_ctx_t *ctx,
+                               em_cplx_t *h_slab_loc,
+                               size_t loc_cols);
+
+int hob_dist_ooc_bcast_vec(hob_dist_ooc_ctx_t *ctx,
+                           em_cplx_t *vec,
+                           size_t count,
+                           int root_rank);
+
+int hob_dist_ooc_sync_rc(hob_dist_ooc_ctx_t *ctx, int local_rc);
+
+void hob_dist_ooc_destroy(hob_dist_ooc_ctx_t *ctx);
+
 #endif /* EM_ENABLE_MPI */
 
 #ifdef __cplusplus

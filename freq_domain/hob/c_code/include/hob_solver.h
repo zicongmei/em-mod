@@ -23,6 +23,11 @@ typedef enum {
     HOB_BACKEND_CUDA = 3
 } hob_backend_t;
 
+typedef enum {
+    HOB_STORAGE_IN_CORE = 0,
+    HOB_STORAGE_OUT_OF_CORE = 1
+} hob_storage_t;
+
 typedef struct {
     vec3_t k_hat;
     vec3_t E0;
@@ -46,6 +51,12 @@ typedef struct {
     em_real_t near_ratio;/* default 2.5 */
 
     hob_backend_t backend;
+    hob_storage_t storage;     /* HOB_STORAGE_IN_CORE (default) or HOB_STORAGE_OUT_OF_CORE */
+    const char *ooc_dir;       /* directory for slab files (default "/tmp/em_hob_ooc") */
+    size_t ooc_slab_cols;      /* explicit slab width B (0 = auto from ooc_max_mem_gib) */
+    double ooc_max_mem_gib;    /* per-rank memory budget (GiB) for active slab (0 = default) */
+    int ooc_keep_files;        /* 0 = delete slab files after solve, 1 = keep */
+
     int num_threads;
     int verbose;
 } hob_config_t;
@@ -57,8 +68,12 @@ typedef struct {
     em_cplx_t *I_sol; /* [num_freqs * num_basis] */
     const char *backend_used;
     const char *precision_used;
+    const char *storage_used;
+    size_t ooc_num_slabs;
+    size_t ooc_slab_cols;
     double time_assemble;
     double time_solve;
+    double time_ooc_io;
     double time_total;
 } hob_solution_t;
 

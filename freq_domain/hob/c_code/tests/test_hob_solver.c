@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define CHECK(cond, msg)                                                       \
     do {                                                                       \
@@ -255,11 +256,107 @@ static int test_closed_cube_topology(void) {
     return 0;
 }
 
+static int test_out_of_core_slab_lu(void) {
+    /* Closed PEC cube (Q=6, p=3, N=108): compare in-core vs multi-slab OOC
+     * across both LAPACK and pure-C backends, testing both aligned (32) and
+     * unaligned (20, 40) slab widths and verifying temp slab cleanup. */
+    vec3_t v[8] = {
+        {EM_R(-0.5), EM_R(-0.5), EM_R(-0.5)}, {EM_R(0.5), EM_R(-0.5), EM_R(-0.5)},
+        {EM_R(0.5),  EM_R(0.5),  EM_R(-0.5)}, {EM_R(-0.5), EM_R(0.5), EM_R(-0.5)},
+        {EM_R(-0.5), EM_R(-0.5), EM_R(0.5)},  {EM_R(0.5), EM_R(-0.5), EM_R(0.5)},
+        {EM_R(0.5),  EM_R(0.5),  EM_R(0.5)},  {EM_R(-0.5), EM_R(0.5), EM_R(0.5)}
+    };
+    int qv[6][4] = {
+        {0, 3, 2, 1}, {4, 5, 6, 7},
+        {0, 1, 5, 4}, {2, 3, 7, 6},
+        {1, 2, 6, 5}, {3, 0, 4, 7}
+    };
+    hob_geom_t g;
+    CHECK(hob_geom_build(8, v, 6, (const int (*)[4])qv, EM_R(1e-9), &g) == HOB_OK,
+          "ooc build cube");
+    hob_basis_set_t b;
+    CHECK(hob_basis_build(&g, 3, 3, &b) == HOB_OK, "ooc cube basis p=3");
+
+    double freqs[] = {100e6, 225e6};
+    hob_source_t src;
+    memset(&src, 0, sizeof(src));
+    src.k_hat = vec3_make(EM_R(0.0), EM_R(0.0), EM_R(-1.0));
+    src.E0 = vec3_make(EM_R(1.0), EM_R(0.0), EM_R(0.0));
+    src.wave_type = HOB_WAVE_UNIT;
+    src.amplitude = EM_R(1.0);
+
+    hob_config_t cfg;
+    hob_config_default(&cfg);
+    cfg.freqs_hz = freqs;
+    cfg.num_freqs = 2;
+    cfg.verbose = 0;
+
+    hob_solution_t s_ref;
+    cfg.storage = HOB_STORAGE_IN_CORE;
+    cfg.backend = HOB_BACKEND_AUTO;
+    CHECK(hob_mom_solve_sweep(&g, &b, &src, &cfg, &s_ref) == HOB_OK,
+          "ooc ref in-core solve");
+    CHECK(strcmp(s_ref.storage_used, "in_core") == 0, "ref storage_used");
+
+    char ooc_dir[128];
+    snprintf(ooc_dir, sizeof(ooc_dir), "/tmp/em_hob_ooc_test_%ld", (long)getpid());
+    double tol = EM_USE_FLOAT ? 1e-4 : 1e-12;
+
+    size_t slab_widths[] = {20, 32, 64};
+    hob_backend_t backends[] = {HOB_BACKEND_AUTO, HOB_BACKEND_CPU};
+    for (size_t bi = 0; bi < 2; ++bi) {
+        for (size_t si = 0; si < 3; ++si) {
+            hob_config_t ocfg = cfg;
+            ocfg.storage = HOB_STORAGE_OUT_OF_CORE;
+            ocfg.backend = backends[bi];
+            ocfg.ooc_dir = ooc_dir;
+            ocfg.ooc_slab_cols = slab_widths[si];
+            ocfg.ooc_keep_files = 0;
+
+            hob_solution_t s_ooc;
+            CHECK(hob_mom_solve_sweep(&g, &b, &src, &ocfg, &s_ooc) == HOB_OK,
+                  "ooc solve sweep");
+            CHECK(strcmp(s_ooc.storage_used, "out_of_core") == 0,
+                  "ooc storage_used");
+            size_t exp_slabs = (b.num_total + slab_widths[si] - 1) / slab_widths[si];
+            CHECK(s_ooc.ooc_num_slabs == exp_slabs, "ooc slab count");
+
+            double max_err = 0.0;
+            for (size_t fi = 0; fi < 2; ++fi) {
+                double err = rel_l2_cplx(s_ooc.I_sol + fi * b.num_total,
+                                         s_ref.I_sol + fi * b.num_total,
+                                         b.num_total);
+                if (err > max_err) max_err = err;
+            }
+            printf("  OOC cube (N=%zu, B=%zu, slabs=%zu, backend=%s): "
+                   "max rel_L2 vs in-core = %.3e\n",
+                   b.num_total, slab_widths[si], s_ooc.ooc_num_slabs,
+                   s_ooc.backend_used, max_err);
+            CHECK(max_err < tol, "ooc matches in-core to machine precision");
+
+            /* Verify slab 0 file was auto-cleaned */
+            char fpath[256];
+            snprintf(fpath, sizeof(fpath), "%s/hob_slab_f0_s0_r0.bin", ooc_dir);
+            CHECK(access(fpath, F_OK) != 0, "ooc slab file auto-cleaned");
+
+            hob_solution_free(&s_ooc);
+        }
+    }
+
+    (void)rmdir(ooc_dir);
+    hob_solution_free(&s_ref);
+    hob_basis_free(&b);
+    hob_geom_free(&g);
+    printf("PASS: test_out_of_core_slab_lu\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== test_hob_solver (precision: %s) ===\n", EM_REAL_NAME);
     if (test_polynomials_and_orthonormality() != 0) return 1;
     if (test_orientation_invariance_and_convergence() != 0) return 1;
     if (test_closed_cube_topology() != 0) return 1;
+    if (test_out_of_core_slab_lu() != 0) return 1;
     printf("ALL test_hob_solver PASSED!\n");
     return 0;
 }

@@ -33,3 +33,20 @@ make USE_CUDA=1 USE_MPI=1 \
      NCCL_HOME=/path/to/nccl \
      NVCC="nvcc -arch=sm_75" -j all build/test_hob_mpi
 ```
+
+## In-Core vs. Out-of-Core Matrix Storage (Zhang–Sarkar Left-Looking Slab LU)
+
+The solver supports both **in-core** and **out-of-core (disk-backed)** matrix storage selectable in the `.cfg` file:
+
+- `storage = in_core` *(default)*: Full impedance matrix $Z$ resides in RAM/GPU VRAM (2D block-cyclic across MPI ranks when `USE_MPI=1`).
+- `storage = out_of_core`: Implements the **Left-Looking Slab Out-of-Core LU** algorithm (Yu Zhang & T. K. Sarkar), partitioning $Z \in \mathbb{C}^{N \times N}$ into vertical slabs $A_k \in \mathbb{C}^{N \times B}$ stored on local disk (`1 x nranks` 1D block-cyclic across MPI ranks). Each slab is assembled directly into host/GPU memory, updated left-looking by streaming previously factored slabs sequentially from disk (`cuBLAS` `TRSM` + `GEMM` / `LAPACK`), factored with rectangular LU (`cusolverMpGetrf` / `zgetrf_`), and written to disk **once** without rewriting earlier slabs for pivoting.
+
+### Out-of-Core Config Keys
+
+```ini
+storage         = out_of_core        # in_core (default) | out_of_core
+ooc_dir         = /tmp/em_hob_ooc    # local fast scratch / NVMe directory for slab files
+ooc_max_mem_gib = 6.0                # per-rank active slab budget in GiB (auto-sizes slab width B)
+# ooc_slab_cols = 8192               # optional explicit slab width B (overrides ooc_max_mem_gib)
+ooc_keep_files  = 0                  # 0 = remove slab files after each frequency (default), 1 = keep
+```

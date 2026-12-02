@@ -78,7 +78,7 @@ ifeq ($(USE_MPI),1)
   override CFLAGS += -DEM_ENABLE_MPI
   override LDFLAGS += -L$(CUSOLVERMP_HOME)/lib -L$(CUSOLVERMP_HOME)/lib64 -L$(NCCL_HOME)/lib -L$(NCCL_HOME)/lib64
   NVCCFLAGS += -DEM_ENABLE_MPI $(MPI_INC) -I$(CUSOLVERMP_HOME)/include -I$(NCCL_HOME)/include
-  LDLIBS := -lcusolverMp -lnccl $(LDLIBS)
+  LDLIBS := -lcusolverMp -lnccl -lcublas $(LDLIBS)
 endif
 
 ifeq ($(USE_OPENMP),1)

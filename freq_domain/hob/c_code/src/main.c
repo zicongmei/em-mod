@@ -40,6 +40,7 @@ typedef struct {
     size_t freq_list_count;
 
     hob_config_t hob_cfg;
+    char ooc_dir[512];
     char out_freq_csv[512];
     char out_current_msh[512];
 } hob_app_config_t;
@@ -60,6 +61,8 @@ static void hob_app_config_default(hob_app_config_t *c) {
 
     hob_config_default(&c->hob_cfg);
     c->hob_cfg.verbose = 1;
+    snprintf(c->ooc_dir, sizeof(c->ooc_dir), "/tmp/em_hob_ooc");
+    c->hob_cfg.ooc_dir = c->ooc_dir;
     snprintf(c->out_freq_csv, sizeof(c->out_freq_csv), "weights_hob.csv");
 }
 
@@ -213,6 +216,42 @@ static int apply_kv(hob_app_config_t *c, const char *key, const char *val) {
         c->hob_cfg.near_ratio = EM_R(atof(val));
     } else if (strcasecmp(key, "solver") == 0) {
         return parse_backend(val, &c->hob_cfg.backend);
+    } else if (strcasecmp(key, "storage") == 0 ||
+               strcasecmp(key, "matrix_storage") == 0 ||
+               strcasecmp(key, "mode") == 0) {
+        if (strcasecmp(val, "in_core") == 0 || strcasecmp(val, "incore") == 0)
+            c->hob_cfg.storage = HOB_STORAGE_IN_CORE;
+        else if (strcasecmp(val, "out_of_core") == 0 ||
+                 strcasecmp(val, "outofcore") == 0 ||
+                 strcasecmp(val, "ooc") == 0 ||
+                 strcasecmp(val, "disk") == 0)
+            c->hob_cfg.storage = HOB_STORAGE_OUT_OF_CORE;
+        else return -1;
+    } else if (strcasecmp(key, "out_of_core") == 0 ||
+               strcasecmp(key, "ooc") == 0) {
+        if (strcasecmp(val, "1") == 0 || strcasecmp(val, "true") == 0 ||
+            strcasecmp(val, "yes") == 0 || strcasecmp(val, "on") == 0)
+            c->hob_cfg.storage = HOB_STORAGE_OUT_OF_CORE;
+        else if (strcasecmp(val, "0") == 0 || strcasecmp(val, "false") == 0 ||
+                 strcasecmp(val, "no") == 0 || strcasecmp(val, "off") == 0)
+            c->hob_cfg.storage = HOB_STORAGE_IN_CORE;
+        else return -1;
+    } else if (strcasecmp(key, "ooc_dir") == 0) {
+        snprintf(c->ooc_dir, sizeof(c->ooc_dir), "%s", val);
+        c->hob_cfg.ooc_dir = c->ooc_dir;
+    } else if (strcasecmp(key, "ooc_slab_cols") == 0) {
+        c->hob_cfg.ooc_slab_cols = (size_t)strtoull(val, NULL, 10);
+    } else if (strcasecmp(key, "ooc_max_mem_gib") == 0 ||
+               strcasecmp(key, "ooc_max_vram_gib") == 0) {
+        c->hob_cfg.ooc_max_mem_gib = atof(val);
+    } else if (strcasecmp(key, "ooc_keep_files") == 0) {
+        if (strcasecmp(val, "1") == 0 || strcasecmp(val, "true") == 0 ||
+            strcasecmp(val, "yes") == 0 || strcasecmp(val, "on") == 0)
+            c->hob_cfg.ooc_keep_files = 1;
+        else if (strcasecmp(val, "0") == 0 || strcasecmp(val, "false") == 0 ||
+                 strcasecmp(val, "no") == 0 || strcasecmp(val, "off") == 0)
+            c->hob_cfg.ooc_keep_files = 0;
+        else return -1;
     } else if (strcasecmp(key, "threads") == 0) {
         c->hob_cfg.num_threads = atoi(val);
     } else if (strcasecmp(key, "verbose") == 0) {
