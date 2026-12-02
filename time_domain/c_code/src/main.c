@@ -43,6 +43,7 @@ typedef struct {
 
     /* Solver configuration */
     em_mod_config_t mod_cfg;
+    char ooc_dir[512];
 
     /* Output paths (basis weights only) */
     char out_laguerre_csv[512];
@@ -79,6 +80,8 @@ static void app_config_default(app_config_t *c) {
 
     em_mod_config_default(&c->mod_cfg);
     c->mod_cfg.verbose = 1;
+    snprintf(c->ooc_dir, sizeof(c->ooc_dir), "/tmp/em_mod_ooc");
+    c->mod_cfg.ooc_dir = c->ooc_dir;
 
     snprintf(c->out_laguerre_csv, sizeof(c->out_laguerre_csv),
              "weights_laguerre.csv");
@@ -187,6 +190,48 @@ static int apply_kv(app_config_t *c, const char *key, const char *val) {
         c->mod_cfg.quad_junc_duffy = atoi(val);
     } else if (strcasecmp(key, "solver") == 0) {
         if (em_ls_parse_backend(val, &c->mod_cfg.backend) != EM_LS_OK) {
+            return -1;
+        }
+    } else if (strcasecmp(key, "storage") == 0 ||
+               strcasecmp(key, "matrix_storage") == 0 ||
+               strcasecmp(key, "mode") == 0) {
+        if (strcasecmp(val, "in_core") == 0 || strcasecmp(val, "incore") == 0) {
+            c->mod_cfg.storage = EM_MOD_STORAGE_IN_CORE;
+        } else if (strcasecmp(val, "out_of_core") == 0 ||
+                   strcasecmp(val, "outofcore") == 0 ||
+                   strcasecmp(val, "ooc") == 0 ||
+                   strcasecmp(val, "disk") == 0) {
+            c->mod_cfg.storage = EM_MOD_STORAGE_OUT_OF_CORE;
+        } else {
+            return -1;
+        }
+    } else if (strcasecmp(key, "out_of_core") == 0 ||
+               strcasecmp(key, "ooc") == 0) {
+        if (strcasecmp(val, "1") == 0 || strcasecmp(val, "true") == 0 ||
+            strcasecmp(val, "yes") == 0 || strcasecmp(val, "on") == 0) {
+            c->mod_cfg.storage = EM_MOD_STORAGE_OUT_OF_CORE;
+        } else if (strcasecmp(val, "0") == 0 || strcasecmp(val, "false") == 0 ||
+                   strcasecmp(val, "no") == 0 || strcasecmp(val, "off") == 0) {
+            c->mod_cfg.storage = EM_MOD_STORAGE_IN_CORE;
+        } else {
+            return -1;
+        }
+    } else if (strcasecmp(key, "ooc_dir") == 0) {
+        snprintf(c->ooc_dir, sizeof(c->ooc_dir), "%s", val);
+        c->mod_cfg.ooc_dir = c->ooc_dir;
+    } else if (strcasecmp(key, "ooc_slab_cols") == 0) {
+        c->mod_cfg.ooc_slab_cols = (size_t)strtoull(val, NULL, 10);
+    } else if (strcasecmp(key, "ooc_max_mem_gib") == 0 ||
+               strcasecmp(key, "ooc_max_vram_gib") == 0) {
+        c->mod_cfg.ooc_max_mem_gib = atof(val);
+    } else if (strcasecmp(key, "ooc_keep_files") == 0) {
+        if (strcasecmp(val, "1") == 0 || strcasecmp(val, "true") == 0 ||
+            strcasecmp(val, "yes") == 0 || strcasecmp(val, "on") == 0) {
+            c->mod_cfg.ooc_keep_files = 1;
+        } else if (strcasecmp(val, "0") == 0 || strcasecmp(val, "false") == 0 ||
+                   strcasecmp(val, "no") == 0 || strcasecmp(val, "off") == 0) {
+            c->mod_cfg.ooc_keep_files = 0;
+        } else {
             return -1;
         }
     } else if (strcasecmp(key, "threads") == 0) {

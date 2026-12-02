@@ -1,3 +1,7 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "mod_solver.h"
 #include "dist_solver.h"
 #include "laguerre.h"
@@ -5,14 +9,63 @@
 #include "quadrature.h"
 #include "singularity.h"
 
+#include <errno.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <time.h>
+#include <unistd.h>
 
 #ifdef _OPENMP
 #include <omp.h>
+#endif
+
+#ifdef EM_MOD_ENABLE_LAPACK
+#if EM_USE_FLOAT
+extern void sgetrf_(const int *m, const int *n, em_real_t *a, const int *lda,
+                    int *ipiv, int *info);
+extern void strsm_(const char *side, const char *uplo, const char *transa,
+                   const char *diag, const int *m, const int *n,
+                   const em_real_t *alpha, const em_real_t *a, const int *lda,
+                   em_real_t *b, const int *ldb);
+extern void sgemm_(const char *transa, const char *transb,
+                   const int *m, const int *n, const int *k,
+                   const em_real_t *alpha, const em_real_t *a, const int *lda,
+                   const em_real_t *b, const int *ldb,
+                   const em_real_t *beta, em_real_t *c, const int *ldc);
+extern void sgemv_(const char *trans, const int *m, const int *n,
+                   const em_real_t *alpha, const em_real_t *a, const int *lda,
+                   const em_real_t *x, const int *incx,
+                   const em_real_t *beta, em_real_t *y, const int *incy);
+#define MOD_LAPACK_GETRF sgetrf_
+#define MOD_BLAS_TRSM    strsm_
+#define MOD_BLAS_GEMM    sgemm_
+#define MOD_BLAS_GEMV    sgemv_
+#else
+extern void dgetrf_(const int *m, const int *n, em_real_t *a, const int *lda,
+                    int *ipiv, int *info);
+extern void dtrsm_(const char *side, const char *uplo, const char *transa,
+                   const char *diag, const int *m, const int *n,
+                   const em_real_t *alpha, const em_real_t *a, const int *lda,
+                   em_real_t *b, const int *ldb);
+extern void dgemm_(const char *transa, const char *transb,
+                   const int *m, const int *n, const int *k,
+                   const em_real_t *alpha, const em_real_t *a, const int *lda,
+                   const em_real_t *b, const int *ldb,
+                   const em_real_t *beta, em_real_t *c, const int *ldc);
+extern void dgemv_(const char *trans, const int *m, const int *n,
+                   const em_real_t *alpha, const em_real_t *a, const int *lda,
+                   const em_real_t *x, const int *incx,
+                   const em_real_t *beta, em_real_t *y, const int *incy);
+#define MOD_LAPACK_GETRF dgetrf_
+#define MOD_BLAS_TRSM    dtrsm_
+#define MOD_BLAS_GEMM    dgemm_
+#define MOD_BLAS_GEMV    dgemv_
+#endif
 #endif
 
 #if EM_USE_FLOAT
@@ -30,7 +83,7 @@ static double wall_time_sec(void) {
     return omp_get_wtime();
 #else
     struct timespec ts;
-    timespec_get(&ts, TIME_UTC);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
 #endif
 }
@@ -48,6 +101,11 @@ void em_mod_config_default(em_mod_config_t *cfg) {
     cfg->near_ratio = EM_R(2.0);
     cfg->mid_ratio = EM_R(5.0);
     cfg->backend = EM_LS_BACKEND_AUTO;
+    cfg->storage = EM_MOD_STORAGE_IN_CORE;
+    cfg->ooc_dir = "/tmp/em_mod_ooc";
+    cfg->ooc_slab_cols = 0;
+    cfg->ooc_max_mem_gib = 0.0;
+    cfg->ooc_keep_files = 0;
     cfg->num_threads = 0;
     cfg->verbose = 0;
 }
@@ -367,6 +425,9 @@ typedef struct {
     em_real_t *B;
     size_t N;
     int distributed;
+    int ooc_mode; /* 1 = assemble only global columns [col0, col1) */
+    size_t col0;
+    size_t col1;
     size_t mb;
     size_t nb;
     size_t nprow;
@@ -379,21 +440,29 @@ typedef struct {
 
 static inline void target_add(const mat_target_t *t, size_t m, size_t n,
                               em_real_t da, em_real_t db) {
-    if (!t->distributed) {
-        size_t idx = n * t->N + m;
-        #pragma omp atomic
-        t->A[idx] += da;
-        #pragma omp atomic
-        t->B[idx] += db;
-        return;
+    size_t idx;
+    if (t->ooc_mode) {
+        if (n < t->col0 || n >= t->col1) return;
+        size_t sn = n - t->col0;
+        if (!t->distributed) {
+            idx = sn * t->N + m;
+        } else {
+            size_t bc = sn / t->nb;
+            if ((bc % t->npcol) != t->mycol) return;
+            size_t lc = (bc / t->npcol) * t->nb + (sn % t->nb);
+            idx = lc * t->N + m;
+        }
+    } else if (!t->distributed) {
+        idx = n * t->N + m;
+    } else {
+        size_t br = m / t->mb;
+        if ((br % t->nprow) != t->myrow) return;
+        size_t bc = n / t->nb;
+        if ((bc % t->npcol) != t->mycol) return;
+        size_t lr = (br / t->nprow) * t->mb + (m % t->mb);
+        size_t lc = (bc / t->npcol) * t->nb + (n % t->nb);
+        idx = lc * t->lld + lr;
     }
-    size_t br = m / t->mb;
-    if ((br % t->nprow) != t->myrow) return;
-    size_t bc = n / t->nb;
-    if ((bc % t->npcol) != t->mycol) return;
-    size_t lr = (br / t->nprow) * t->mb + (m % t->mb);
-    size_t lc = (bc / t->npcol) * t->nb + (n % t->nb);
-    size_t idx = lc * t->lld + lr;
     #pragma omp atomic
     t->A[idx] += da;
     #pragma omp atomic
@@ -435,13 +504,15 @@ static int assemble_matrices_into(const em_geom_t *g, const em_basis_set_t *b,
         return EM_ERR_INVALID_ARG;
     }
 
-    size_t loc_elems = tgt->distributed ? (tgt->lld * tgt->loc_n)
-                                        : (tgt->N * tgt->N);
-    if (loc_elems > 0) {
-        if (!tgt->A || !tgt->B) return EM_ERR_INVALID_ARG;
-        memset(tgt->A, 0, loc_elems * sizeof(em_real_t));
-        memset(tgt->B, 0, loc_elems * sizeof(em_real_t));
+    size_t loc_elems = (tgt->ooc_mode || tgt->distributed)
+                           ? (tgt->lld * tgt->loc_n)
+                           : (tgt->N * tgt->N);
+    if (loc_elems == 0) {
+        return EM_OK;
     }
+    if (!tgt->A || !tgt->B) return EM_ERR_INVALID_ARG;
+    memset(tgt->A, 0, loc_elems * sizeof(em_real_t));
+    memset(tgt->B, 0, loc_elems * sizeof(em_real_t));
 
     em_real_t kappa = s / (EM_R(2.0) * EM_C0);
     em_real_t inv_4pi = EM_R(1.0) / (EM_R(4.0) * EM_PI);
@@ -465,9 +536,10 @@ static int assemble_matrices_into(const em_geom_t *g, const em_basis_set_t *b,
 
     /* 1. Triangle-Triangle (RWG-RWG) */
     if (g->num_tris > 0 && b->num_rwg > 0) {
+        int use_tri_filter = (tgt->ooc_mode || tgt->distributed);
         uint8_t *tri_r_act = NULL;
         uint8_t *tri_c_act = NULL;
-        if (tgt->distributed) {
+        if (use_tri_filter) {
             tri_r_act = (uint8_t *)calloc(g->num_tris, sizeof(uint8_t));
             tri_c_act = (uint8_t *)calloc(g->num_tris, sizeof(uint8_t));
             if (!tri_r_act || !tri_c_act) {
@@ -480,13 +552,28 @@ static int assemble_matrices_into(const em_geom_t *g, const em_basis_set_t *b,
             }
             for (size_t p = 0; p < g->num_tris; ++p) {
                 const em_tri_inc_t *inc_p = &b->tri_inc[p];
-                for (int im = 0; im < inc_p->count; ++im) {
-                    size_t m = (size_t)inc_p->basis_idx[im];
-                    if (((m / tgt->mb) % tgt->nprow) == tgt->myrow) {
-                        tri_r_act[p] = 1u;
+                if (inc_p->count == 0) continue;
+                if (tgt->ooc_mode) {
+                    tri_r_act[p] = 1u;
+                    for (int im = 0; im < inc_p->count; ++im) {
+                        size_t m = (size_t)inc_p->basis_idx[im];
+                        if (m < tgt->col0 || m >= tgt->col1) continue;
+                        size_t sn = m - tgt->col0;
+                        if (!tgt->distributed ||
+                            ((sn / tgt->nb) % tgt->npcol) == tgt->mycol) {
+                            tri_c_act[p] = 1u;
+                            break;
+                        }
                     }
-                    if (((m / tgt->nb) % tgt->npcol) == tgt->mycol) {
-                        tri_c_act[p] = 1u;
+                } else {
+                    for (int im = 0; im < inc_p->count; ++im) {
+                        size_t m = (size_t)inc_p->basis_idx[im];
+                        if (((m / tgt->mb) % tgt->nprow) == tgt->myrow) {
+                            tri_r_act[p] = 1u;
+                        }
+                        if (((m / tgt->nb) % tgt->npcol) == tgt->mycol) {
+                            tri_c_act[p] = 1u;
+                        }
                     }
                 }
             }
@@ -496,12 +583,12 @@ static int assemble_matrices_into(const em_geom_t *g, const em_basis_set_t *b,
         for (size_t p = 0; p < g->num_tris; ++p) {
             const em_tri_inc_t *inc_p = &b->tri_inc[p];
             if (inc_p->count == 0) continue;
-            if (tgt->distributed && !tri_r_act[p] && !tri_c_act[p]) continue;
+            if (use_tri_filter && !tri_r_act[p] && !tri_c_act[p]) continue;
 
             for (size_t q = p; q < g->num_tris; ++q) {
                 const em_tri_inc_t *inc_q = &b->tri_inc[q];
                 if (inc_q->count == 0) continue;
-                if (tgt->distributed) {
+                if (use_tri_filter) {
                     int want_pq = (tri_r_act[p] && tri_c_act[q]);
                     int want_qp = (p != q) && (tri_r_act[q] && tri_c_act[p]);
                     if (!want_pq && !want_qp) continue;
@@ -1790,6 +1877,877 @@ static inline void accum_lag_scalar(em_real_t R, em_real_t s, int i,
     *out_d_sum = ds;
 }
 
+/* ---------------- Out-of-Core Left-Looking Real Slab LU Engine ---------------- */
+
+static void cpu_real_laswp(em_real_t *A, size_t lda, size_t ncols,
+                           size_t col_offset, size_t n_pivs,
+                           const int64_t *ipiv_1based) {
+    if (ncols == 0 || n_pivs == 0) return;
+    #pragma omp parallel for schedule(static) if (ncols > 16)
+    for (size_t j = 0; j < ncols; ++j) {
+        em_real_t *col = A + j * lda;
+        for (size_t c = 0; c < n_pivs; ++c) {
+            size_t r1 = col_offset + c;
+            size_t r2 = col_offset + (size_t)(ipiv_1based[c] - 1);
+            if (r1 != r2) {
+                em_real_t tmp = col[r1];
+                col[r1] = col[r2];
+                col[r2] = tmp;
+            }
+        }
+    }
+}
+
+static void cpu_real_trsm_llnu(size_t m, size_t n,
+                               const em_real_t *L, size_t ldL,
+                               em_real_t *B, size_t ldB) {
+    if (m == 0 || n == 0) return;
+    #pragma omp parallel for schedule(static) if (n > 8)
+    for (size_t j = 0; j < n; ++j) {
+        em_real_t *bj = B + j * ldB;
+        for (size_t k = 0; k < m; ++k) {
+            em_real_t bkj = bj[k];
+            const em_real_t *lk = L + k * ldL;
+            for (size_t i = k + 1; i < m; ++i) {
+                bj[i] -= lk[i] * bkj;
+            }
+        }
+    }
+}
+
+static void cpu_real_gemm_nn_sub(size_t m, size_t n, size_t k,
+                                 const em_real_t *A, size_t ldA,
+                                 const em_real_t *B, size_t ldB,
+                                 em_real_t *C, size_t ldC) {
+    if (m == 0 || n == 0 || k == 0) return;
+    #pragma omp parallel for schedule(static) if (n > 4)
+    for (size_t j = 0; j < n; ++j) {
+        em_real_t *cj = C + j * ldC;
+        const em_real_t *bj = B + j * ldB;
+        for (size_t p = 0; p < k; ++p) {
+            em_real_t bpj = bj[p];
+            const em_real_t *ap = A + p * ldA;
+            for (size_t i = 0; i < m; ++i) {
+                cj[i] -= ap[i] * bpj;
+            }
+        }
+    }
+}
+
+static int cpu_real_getrf_rect(size_t m, size_t n, em_real_t *A, size_t lda,
+                               int64_t *ipiv_1based) {
+    if (m < n) return EM_ERR_INVALID_ARG;
+    for (size_t k = 0; k < n; ++k) {
+        size_t p = k;
+        em_real_t maxv = EM_FABS(A[k * lda + k]);
+        for (size_t i = k + 1; i < m; ++i) {
+            em_real_t v = EM_FABS(A[k * lda + i]);
+            if (v > maxv) {
+                maxv = v;
+                p = i;
+            }
+        }
+        if (!(maxv > EM_R(0.0))) {
+            return EM_ERR_SOLVER;
+        }
+        ipiv_1based[k] = (int64_t)(p + 1);
+        if (p != k) {
+            for (size_t j = 0; j < n; ++j) {
+                em_real_t tmp = A[j * lda + k];
+                A[j * lda + k] = A[j * lda + p];
+                A[j * lda + p] = tmp;
+            }
+        }
+        em_real_t inv_diag = EM_R(1.0) / A[k * lda + k];
+        em_real_t *col_k = A + k * lda;
+        for (size_t i = k + 1; i < m; ++i) {
+            col_k[i] *= inv_diag;
+        }
+        #pragma omp parallel for schedule(static) if (n - k > 32)
+        for (size_t j = k + 1; j < n; ++j) {
+            em_real_t akj = A[j * lda + k];
+            em_real_t *col_j = A + j * lda;
+            for (size_t i = k + 1; i < m; ++i) {
+                col_j[i] -= col_k[i] * akj;
+            }
+        }
+    }
+    return EM_OK;
+}
+
+static void local_mod_ooc_update_panel(em_ls_backend_t backend, size_t N,
+                                       em_real_t *h_slab, size_t slab_cols,
+                                       size_t g_col0, size_t w,
+                                       const em_real_t *h_panel) {
+    if (slab_cols == 0 || w == 0) return;
+    size_t rows = N - g_col0;
+    size_t rem_rows = rows - w;
+#ifdef EM_MOD_ENABLE_LAPACK
+    if (backend != EM_LS_BACKEND_CPU) {
+        char side = 'L', uplo = 'L', trans = 'N', diag = 'U';
+        int wi = (int)w;
+        int nci = (int)slab_cols;
+        int ldL = (int)rows;
+        int ldB = (int)N;
+        em_real_t one = EM_R(1.0);
+        em_real_t neg_one = EM_R(-1.0);
+        MOD_BLAS_TRSM(&side, &uplo, &trans, &diag, &wi, &nci, &one,
+                      h_panel, &ldL, h_slab + g_col0, &ldB);
+        if (rem_rows > 0) {
+            int rmi = (int)rem_rows;
+            MOD_BLAS_GEMM(&trans, &trans, &rmi, &nci, &wi, &neg_one,
+                          h_panel + w, &ldL,
+                          h_slab + g_col0, &ldB,
+                          &one, h_slab + g_col0 + w, &ldB);
+        }
+        return;
+    }
+#else
+    (void)backend;
+#endif
+    cpu_real_trsm_llnu(w, slab_cols, h_panel, rows, h_slab + g_col0, N);
+    if (rem_rows > 0) {
+        cpu_real_gemm_nn_sub(rem_rows, slab_cols, w,
+                             h_panel + w, rows,
+                             h_slab + g_col0, N,
+                             h_slab + g_col0 + w, N);
+    }
+}
+
+static int local_mod_ooc_factor_panel(em_ls_backend_t backend, size_t N,
+                                      em_real_t *h_slab, size_t col_offset,
+                                      size_t slab_cols, int64_t *ipiv_out,
+                                      const char **used_name) {
+    size_t M_k = N - col_offset;
+#ifdef EM_MOD_ENABLE_LAPACK
+    if (backend != EM_LS_BACKEND_CPU) {
+        int mi = (int)M_k;
+        int ni = (int)slab_cols;
+        int lda = (int)N;
+        int info = 0;
+        int *ipiv_i = (int *)malloc(slab_cols * sizeof(int));
+        if (!ipiv_i) return EM_ERR_ALLOC;
+        MOD_LAPACK_GETRF(&mi, &ni, h_slab + col_offset, &lda, ipiv_i, &info);
+        if (info == 0) {
+            for (size_t c = 0; c < slab_cols; ++c) {
+                ipiv_out[c] = (int64_t)ipiv_i[c];
+            }
+        }
+        free(ipiv_i);
+        if (used_name) *used_name = "lapack+ooc";
+        return (info == 0) ? EM_OK : EM_ERR_SOLVER;
+    }
+#else
+    (void)backend;
+#endif
+    if (used_name) *used_name = "cpu+ooc";
+    return cpu_real_getrf_rect(M_k, slab_cols, h_slab + col_offset, N, ipiv_out);
+}
+
+static void local_mod_ooc_gemv_add(em_ls_backend_t backend, size_t N, size_t w,
+                                   const em_real_t *panel,
+                                   const em_real_t *x_sub, em_real_t *y) {
+    if (w == 0) return;
+#ifdef EM_MOD_ENABLE_LAPACK
+    if (backend != EM_LS_BACKEND_CPU) {
+        char trans = 'N';
+        int mi = (int)N;
+        int ni = (int)w;
+        int inc = 1;
+        em_real_t one = EM_R(1.0);
+        MOD_BLAS_GEMV(&trans, &mi, &ni, &one, panel, &mi, x_sub, &inc, &one, y,
+                      &inc);
+        return;
+    }
+#else
+    (void)backend;
+#endif
+    #pragma omp parallel for schedule(static) if (N > 256)
+    for (size_t r = 0; r < N; ++r) {
+        em_real_t sum = EM_R(0.0);
+        for (size_t c = 0; c < w; ++c) {
+            sum += panel[c * N + r] * x_sub[c];
+        }
+        y[r] += sum;
+    }
+}
+
+static int mod_ooc_mkdir_p(const char *path) {
+    if (!path || path[0] == '\0') return EM_ERR_INVALID_ARG;
+    char tmp[512];
+    size_t len = strlen(path);
+    if (len >= sizeof(tmp)) return EM_ERR_INVALID_ARG;
+    memcpy(tmp, path, len + 1);
+    while (len > 1 && tmp[len - 1] == '/') tmp[--len] = '\0';
+    for (char *p = tmp + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return EM_ERR_IO;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return EM_ERR_IO;
+    return EM_OK;
+}
+
+static void mod_ooc_slab_path(char *out, size_t out_sz, const char *dir,
+                              const char *tag, size_t slab_idx, int rank) {
+    snprintf(out, out_sz, "%s/mod_%s_s%zu_r%d.bin", dir, tag, slab_idx, rank);
+}
+
+static int mod_ooc_write_all(FILE *fp, const void *buf, size_t nbytes) {
+    const unsigned char *p = (const unsigned char *)buf;
+    const size_t chunk = (size_t)128 * 1024 * 1024;
+    while (nbytes > 0) {
+        size_t n = (nbytes > chunk) ? chunk : nbytes;
+        if (fwrite(p, 1, n, fp) != n) return EM_ERR_IO;
+        p += n;
+        nbytes -= n;
+    }
+    return EM_OK;
+}
+
+static int mod_ooc_read_all(FILE *fp, void *buf, size_t nbytes) {
+    unsigned char *p = (unsigned char *)buf;
+    const size_t chunk = (size_t)128 * 1024 * 1024;
+    while (nbytes > 0) {
+        size_t n = (nbytes > chunk) ? chunk : nbytes;
+        if (fread(p, 1, n, fp) != n) return EM_ERR_IO;
+        p += n;
+        nbytes -= n;
+    }
+    return EM_OK;
+}
+
+static int mod_ooc_read_panel_compact(FILE *fp, size_t N, size_t loc_col0,
+                                      size_t w, size_t row0, em_real_t *buf) {
+    off_t byte_off = (off_t)(loc_col0 * N) * (off_t)sizeof(em_real_t);
+    if (fseeko(fp, byte_off, SEEK_SET) != 0) return EM_ERR_IO;
+    int rc = mod_ooc_read_all(fp, buf, N * w * sizeof(em_real_t));
+    if (rc != EM_OK) return rc;
+    if (row0 > 0) {
+        size_t rows = N - row0;
+        for (size_t c = 0; c < w; ++c) {
+            memmove(buf + c * rows, buf + c * N + row0,
+                    rows * sizeof(em_real_t));
+        }
+    }
+    return EM_OK;
+}
+
+static size_t mod_ooc_local_cols(size_t slab_cols, size_t nb,
+                                 int use_dist, int rank, int nranks) {
+    if (!use_dist) return slab_cols;
+#ifdef EM_ENABLE_MPI
+    return em_dist_ooc_numroc(slab_cols, nb, rank, nranks);
+#else
+    (void)nb; (void)rank; (void)nranks;
+    return slab_cols;
+#endif
+}
+
+static void mod_ooc_choose_params(size_t N, const em_mod_config_t *cfg,
+                                  int use_dist, int nranks,
+                                  size_t *out_nb, size_t *out_slab_cols,
+                                  size_t *out_num_slabs) {
+    size_t np = (use_dist && nranks > 0) ? (size_t)nranks : 1;
+    size_t nb = 512;
+    if (N < 512) {
+        nb = 16;
+    } else if (N < 4096) {
+        nb = 128;
+    } else if (N < 16384) {
+        nb = 256;
+    }
+    if (nb > N) nb = N;
+
+    size_t slab_cols = 0;
+    if (cfg->ooc_slab_cols > 0) {
+        slab_cols = cfg->ooc_slab_cols;
+        if (slab_cols > N) slab_cols = N;
+        while (nb > 16 && nb > slab_cols) nb /= 2;
+        if (nb > slab_cols) nb = slab_cols;
+    } else {
+        double budget_gib =
+            (cfg->ooc_max_mem_gib > 0.0) ? cfg->ooc_max_mem_gib : 6.0;
+        double budget_bytes = budget_gib * 1024.0 * 1024.0 * 1024.0;
+        double bytes_per_col = (double)N * (double)sizeof(em_real_t);
+        size_t loc_target = (size_t)floor(budget_bytes / bytes_per_col);
+        if (loc_target < nb) loc_target = nb;
+        size_t step = nb * np;
+        slab_cols = ((loc_target * np) / step) * step;
+        if (slab_cols < step) slab_cols = step;
+        if (slab_cols > N) slab_cols = N;
+    }
+
+    size_t num_slabs = (N + slab_cols - 1) / slab_cols;
+    *out_nb = nb;
+    *out_slab_cols = slab_cols;
+    *out_num_slabs = num_slabs;
+}
+
+typedef struct {
+    int active;
+    char ooc_dir[512];
+    size_t N;
+    size_t nb;
+    size_t slab_cols;
+    size_t num_slabs;
+    size_t *slab_col0;
+    size_t *slab_width;
+    size_t *slab_loc_cols;
+    int64_t **ipiv_all;
+    em_real_t *h_panel;
+    int use_dist;
+    int mpi_rank;
+    int mpi_size;
+    int keep_files;
+    em_ls_backend_t backend;
+    double time_ooc_io;
+    const char *backend_used;
+#ifdef EM_ENABLE_MPI
+    em_dist_ooc_ctx_t *dist_ctx;
+#endif
+} mod_ooc_state_t;
+
+static void mod_ooc_cleanup_files(const mod_ooc_state_t *st) {
+    if (!st || !st->active) return;
+    static const char *tags[3] = {"alpha", "beta", "lu"};
+    char path[640];
+    for (size_t s = 0; s < st->num_slabs; ++s) {
+        for (int ti = 0; ti < 3; ++ti) {
+            mod_ooc_slab_path(path, sizeof(path), st->ooc_dir, tags[ti], s,
+                              st->mpi_rank);
+            (void)unlink(path);
+        }
+    }
+}
+
+static void mod_ooc_destroy(mod_ooc_state_t *st, int force_unlink) {
+    if (!st || !st->active) return;
+    if (!st->keep_files || force_unlink) {
+        mod_ooc_cleanup_files(st);
+    }
+    if (st->ipiv_all) {
+        for (size_t s = 0; s < st->num_slabs; ++s) free(st->ipiv_all[s]);
+    }
+    free(st->ipiv_all);
+    free(st->slab_col0);
+    free(st->slab_width);
+    free(st->slab_loc_cols);
+    free(st->h_panel);
+#ifdef EM_ENABLE_MPI
+    em_dist_ooc_destroy(st->dist_ctx);
+#endif
+    memset(st, 0, sizeof(*st));
+}
+
+static int mod_ooc_sync_rc(mod_ooc_state_t *st, int rc) {
+#ifdef EM_ENABLE_MPI
+    if (st->use_dist && st->dist_ctx) {
+        return em_dist_ooc_sync_rc(st->dist_ctx, rc);
+    }
+#else
+    (void)st;
+#endif
+    return rc;
+}
+
+static int mod_ooc_build_and_factor(
+    const em_geom_t *g, const em_basis_set_t *b, const em_mod_config_t *cfg,
+    em_real_t s, em_real_t c_a, em_real_t c_b,
+    int use_dist, int mpi_rank, int mpi_size,
+    mod_ooc_state_t *st, double *out_time_asm, double *out_time_fact) {
+    memset(st, 0, sizeof(*st));
+    size_t N = b->num_total;
+    const char *dir =
+        (cfg->ooc_dir && cfg->ooc_dir[0] != '\0') ? cfg->ooc_dir : "/tmp/em_mod_ooc";
+
+    st->active = 1;
+    snprintf(st->ooc_dir, sizeof(st->ooc_dir), "%s", dir);
+    st->N = N;
+    st->use_dist = use_dist;
+    st->mpi_rank = mpi_rank;
+    st->mpi_size = mpi_size;
+    st->keep_files = cfg->ooc_keep_files;
+    st->backend = cfg->backend;
+    st->backend_used = "none";
+
+    mod_ooc_choose_params(N, cfg, use_dist, mpi_size,
+                          &st->nb, &st->slab_cols, &st->num_slabs);
+
+    size_t max_loc_cols =
+        mod_ooc_local_cols(st->slab_cols, st->nb, use_dist, mpi_rank, mpi_size);
+    size_t slab_elems = N * (max_loc_cols > 0 ? max_loc_cols : 1);
+
+    st->slab_col0 = (size_t *)calloc(st->num_slabs, sizeof(size_t));
+    st->slab_width = (size_t *)calloc(st->num_slabs, sizeof(size_t));
+    st->slab_loc_cols = (size_t *)calloc(st->num_slabs, sizeof(size_t));
+    st->ipiv_all = (int64_t **)calloc(st->num_slabs, sizeof(int64_t *));
+    st->h_panel = (em_real_t *)malloc(N * st->nb * sizeof(em_real_t));
+    em_real_t *h_alpha_slab = (em_real_t *)malloc(slab_elems * sizeof(em_real_t));
+    em_real_t *h_beta_slab = (em_real_t *)malloc(slab_elems * sizeof(em_real_t));
+
+    int rc = EM_OK;
+    if (!st->slab_col0 || !st->slab_width || !st->slab_loc_cols ||
+        !st->ipiv_all || !st->h_panel || !h_alpha_slab || !h_beta_slab) {
+        rc = EM_ERR_ALLOC;
+    }
+    if (rc == EM_OK) {
+        for (size_t k = 0; k < st->num_slabs; ++k) {
+            size_t c0 = k * st->slab_cols;
+            size_t w = (c0 + st->slab_cols <= N) ? st->slab_cols : (N - c0);
+            st->slab_col0[k] = c0;
+            st->slab_width[k] = w;
+            st->slab_loc_cols[k] =
+                mod_ooc_local_cols(w, st->nb, use_dist, mpi_rank, mpi_size);
+            st->ipiv_all[k] = (int64_t *)malloc(w * sizeof(int64_t));
+            if (!st->ipiv_all[k]) rc = EM_ERR_ALLOC;
+        }
+    }
+
+#ifdef EM_ENABLE_MPI
+    if (rc == EM_OK && use_dist) {
+        rc = em_dist_ooc_create(N, st->slab_cols, st->nb, cfg->verbose,
+                                &st->dist_ctx);
+    }
+#endif
+    if (rc == EM_OK) rc = mod_ooc_mkdir_p(st->ooc_dir);
+    rc = mod_ooc_sync_rc(st, rc);
+    if (rc != EM_OK) {
+        free(h_alpha_slab);
+        free(h_beta_slab);
+        mod_ooc_destroy(st, 1);
+        return rc;
+    }
+
+    if (cfg->verbose && mpi_rank == 0) {
+        double mat_gib = (double)N * (double)N * (double)sizeof(em_real_t) /
+                         (1024.0 * 1024.0 * 1024.0);
+        double slab_gib = (double)N * (double)max_loc_cols *
+                          (double)sizeof(em_real_t) /
+                          (1024.0 * 1024.0 * 1024.0);
+        printf("[em-mod-ooc] out-of-core left-looking real slab LU: "
+               "N=%zu (Z=%.2f GiB, alpha+beta+LU=%.2f GiB), slabs=%zu, "
+               "slab_cols=%zu, nb=%zu, rank_slab=%.2f GiB, dir='%s'\n",
+               N, mat_gib, 3.0 * mat_gib, st->num_slabs, st->slab_cols, st->nb,
+               slab_gib, st->ooc_dir);
+        fflush(stdout);
+    }
+
+    double t_asm_tot = 0.0;
+    double t_fact_tot = 0.0;
+    char path[640];
+
+    for (size_t k = 0; k < st->num_slabs && rc == EM_OK; ++k) {
+        size_t col_k = st->slab_col0[k];
+        size_t B_k = st->slab_width[k];
+        size_t loc_k = st->slab_loc_cols[k];
+
+        mat_target_t tgt;
+        memset(&tgt, 0, sizeof(tgt));
+        tgt.A = h_alpha_slab;
+        tgt.B = h_beta_slab;
+        tgt.N = N;
+        tgt.distributed = use_dist;
+        tgt.ooc_mode = 1;
+        tgt.col0 = col_k;
+        tgt.col1 = col_k + B_k;
+        tgt.nb = st->nb;
+        tgt.npcol = use_dist ? (size_t)mpi_size : 1;
+        tgt.mycol = use_dist ? (size_t)mpi_rank : 0;
+        tgt.lld = N;
+        tgt.loc_n = loc_k;
+
+#ifdef EM_ENABLE_MPI
+        if (use_dist) em_dist_barrier();
+#endif
+        double ta0 = wall_time_sec();
+        rc = assemble_matrices_into(g, b, cfg, s, &tgt, NULL);
+        rc = mod_ooc_sync_rc(st, rc);
+#ifdef EM_ENABLE_MPI
+        if (use_dist) em_dist_barrier();
+#endif
+        double ta_slab = wall_time_sec() - ta0;
+        t_asm_tot += ta_slab;
+        if (rc != EM_OK) break;
+
+        double tf0 = wall_time_sec();
+        double tio_slab = 0.0;
+
+        /* Write alpha & beta slabs to disk, then build Z_slab in-place in h_alpha_slab */
+        if (loc_k > 0) {
+            size_t slab_bytes = N * loc_k * sizeof(em_real_t);
+            double io0 = wall_time_sec();
+            mod_ooc_slab_path(path, sizeof(path), st->ooc_dir, "alpha", k, mpi_rank);
+            FILE *fa = fopen(path, "wb");
+            if (!fa) {
+                rc = EM_ERR_IO;
+            } else {
+                rc = mod_ooc_write_all(fa, h_alpha_slab, slab_bytes);
+                if (fclose(fa) != 0 && rc == EM_OK) rc = EM_ERR_IO;
+            }
+            if (rc == EM_OK) {
+                mod_ooc_slab_path(path, sizeof(path), st->ooc_dir, "beta", k, mpi_rank);
+                FILE *fb = fopen(path, "wb");
+                if (!fb) {
+                    rc = EM_ERR_IO;
+                } else {
+                    rc = mod_ooc_write_all(fb, h_beta_slab, slab_bytes);
+                    if (fclose(fb) != 0 && rc == EM_OK) rc = EM_ERR_IO;
+                }
+            }
+            double dio = wall_time_sec() - io0;
+            tio_slab += dio;
+            st->time_ooc_io += dio;
+
+            if (rc == EM_OK) {
+                size_t ne = N * loc_k;
+                #pragma omp parallel for schedule(static)
+                for (size_t idx = 0; idx < ne; ++idx) {
+                    h_alpha_slab[idx] =
+                        c_a * h_alpha_slab[idx] + c_b * h_beta_slab[idx];
+                }
+            }
+        }
+        rc = mod_ooc_sync_rc(st, rc);
+        if (rc != EM_OK) break;
+
+#ifdef EM_ENABLE_MPI
+        if (use_dist) {
+            rc = em_dist_ooc_upload_slab(st->dist_ctx, h_alpha_slab, loc_k);
+            rc = mod_ooc_sync_rc(st, rc);
+            if (rc != EM_OK) break;
+        }
+#endif
+
+        /* Left-looking updates from previously factored LU slabs j = 0 .. k-1 */
+        for (size_t j = 0; j < k && rc == EM_OK; ++j) {
+            size_t col_j = st->slab_col0[j];
+            size_t B_j = st->slab_width[j];
+            size_t loc_j = st->slab_loc_cols[j];
+
+            if (!use_dist) {
+                cpu_real_laswp(h_alpha_slab, N, loc_k, col_j, B_j,
+                               st->ipiv_all[j]);
+            } else {
+#ifdef EM_ENABLE_MPI
+                rc = em_dist_ooc_apply_pivots(st->dist_ctx, loc_k, col_j, B_j,
+                                              st->ipiv_all[j]);
+                rc = mod_ooc_sync_rc(st, rc);
+                if (rc != EM_OK) break;
+#endif
+            }
+
+            FILE *fp_j = NULL;
+            if (loc_j > 0) {
+                mod_ooc_slab_path(path, sizeof(path), st->ooc_dir, "lu", j, mpi_rank);
+                fp_j = fopen(path, "rb");
+                if (!fp_j) rc = EM_ERR_IO;
+            }
+            rc = mod_ooc_sync_rc(st, rc);
+            if (rc != EM_OK) {
+                if (fp_j) fclose(fp_j);
+                break;
+            }
+
+            size_t n_sub = (B_j + st->nb - 1) / st->nb;
+            for (size_t t = 0; t < n_sub && rc == EM_OK; ++t) {
+                size_t g_col0 = col_j + t * st->nb;
+                size_t w = (t * st->nb + st->nb <= B_j) ? st->nb : (B_j - t * st->nb);
+                int owner = use_dist ? (int)(t % (size_t)mpi_size) : 0;
+
+                if (mpi_rank == owner) {
+                    size_t loc_col0 =
+                        (t / (size_t)(use_dist ? mpi_size : 1)) * st->nb;
+                    double io0 = wall_time_sec();
+                    rc = mod_ooc_read_panel_compact(fp_j, N, loc_col0, w, g_col0,
+                                                    st->h_panel);
+                    double dio = wall_time_sec() - io0;
+                    tio_slab += dio;
+                    st->time_ooc_io += dio;
+                }
+                rc = mod_ooc_sync_rc(st, rc);
+                if (rc != EM_OK) break;
+
+                if (!use_dist) {
+                    local_mod_ooc_update_panel(cfg->backend, N, h_alpha_slab,
+                                               loc_k, g_col0, w, st->h_panel);
+                } else {
+#ifdef EM_ENABLE_MPI
+                    rc = em_dist_ooc_update_panel(
+                        st->dist_ctx, loc_k, g_col0, w, owner,
+                        (mpi_rank == owner) ? st->h_panel : NULL);
+                    rc = mod_ooc_sync_rc(st, rc);
+#endif
+                }
+            }
+            if (fp_j) fclose(fp_j);
+        }
+        if (rc != EM_OK) break;
+
+        /* Rectangular LU factorization of active slab panel (N - col_k) x B_k */
+        if (!use_dist) {
+            rc = local_mod_ooc_factor_panel(cfg->backend, N, h_alpha_slab,
+                                            col_k, B_k, st->ipiv_all[k],
+                                            &st->backend_used);
+        } else {
+#ifdef EM_ENABLE_MPI
+            rc = em_dist_ooc_factor_panel(st->dist_ctx, col_k, B_k, loc_k,
+                                          st->ipiv_all[k]);
+            st->backend_used = "cuda+mpi+cusolverMp+ooc";
+#endif
+        }
+        if (rc != EM_OK) break;
+
+        size_t M_k = N - col_k;
+        for (size_t c = 0; c < B_k; ++c) {
+            if (st->ipiv_all[k][c] < 1 || (size_t)st->ipiv_all[k][c] > M_k) {
+                fprintf(stderr,
+                        "[em-mod-ooc rank %d] Error: invalid pivot ipiv[%zu]=%lld (M_k=%zu)\n",
+                        mpi_rank, c, (long long)st->ipiv_all[k][c], M_k);
+                rc = EM_ERR_SOLVER;
+                break;
+            }
+        }
+        rc = mod_ooc_sync_rc(st, rc);
+        if (rc != EM_OK) break;
+
+#ifdef EM_ENABLE_MPI
+        if (use_dist) {
+            rc = em_dist_ooc_download_slab(st->dist_ctx, h_alpha_slab, loc_k);
+            rc = mod_ooc_sync_rc(st, rc);
+            if (rc != EM_OK) break;
+        }
+#endif
+        if (loc_k > 0) {
+            double io0 = wall_time_sec();
+            mod_ooc_slab_path(path, sizeof(path), st->ooc_dir, "lu", k, mpi_rank);
+            FILE *fw = fopen(path, "wb");
+            if (!fw) {
+                rc = EM_ERR_IO;
+            } else {
+                rc = mod_ooc_write_all(fw, h_alpha_slab,
+                                       N * loc_k * sizeof(em_real_t));
+                if (fclose(fw) != 0 && rc == EM_OK) rc = EM_ERR_IO;
+            }
+            double dio = wall_time_sec() - io0;
+            tio_slab += dio;
+            st->time_ooc_io += dio;
+        }
+        rc = mod_ooc_sync_rc(st, rc);
+#ifdef EM_ENABLE_MPI
+        if (use_dist) em_dist_barrier();
+#endif
+        double tf_slab = wall_time_sec() - tf0;
+        t_fact_tot += tf_slab;
+
+        if (cfg->verbose && mpi_rank == 0 && rc == EM_OK) {
+            printf("[em-mod-ooc] slab %zu/%zu (cols [%zu,%zu)): "
+                   "asm=%.2fs, fact+upd+io=%.2fs (io=%.2fs)\n",
+                   k + 1, st->num_slabs, col_k, col_k + B_k,
+                   ta_slab, tf_slab, tio_slab);
+            fflush(stdout);
+        }
+    }
+
+    free(h_alpha_slab);
+    free(h_beta_slab);
+
+    if (rc != EM_OK) {
+        mod_ooc_destroy(st, 1);
+        return rc;
+    }
+
+#ifdef EM_ENABLE_MPI
+    /* Release GPU factorization buffers so CUDA marching gets full VRAM */
+    if (use_dist && st->dist_ctx) {
+        em_dist_ooc_release_factor_gpu(st->dist_ctx);
+    }
+#endif
+
+    if (out_time_asm) *out_time_asm = t_asm_tot;
+    if (out_time_fact) *out_time_fact = t_fact_tot;
+    return EM_OK;
+}
+
+static int mod_ooc_matvec(mod_ooc_state_t *st, const char *tag,
+                          const em_real_t *x_global, em_real_t *y_out) {
+    size_t N = st->N;
+    memset(y_out, 0, N * sizeof(em_real_t));
+    int rc = EM_OK;
+    char path[640];
+
+    for (size_t k = 0; k < st->num_slabs && rc == EM_OK; ++k) {
+        size_t loc_k = st->slab_loc_cols[k];
+        if (loc_k == 0) continue;
+
+        size_t col_k = st->slab_col0[k];
+        size_t B_k = st->slab_width[k];
+        mod_ooc_slab_path(path, sizeof(path), st->ooc_dir, tag, k, st->mpi_rank);
+        FILE *fp = fopen(path, "rb");
+        if (!fp) {
+            rc = EM_ERR_IO;
+            break;
+        }
+
+        size_t n_sub = (B_k + st->nb - 1) / st->nb;
+        for (size_t t = 0; t < n_sub && rc == EM_OK; ++t) {
+            int owner = st->use_dist ? (int)(t % (size_t)st->mpi_size) : 0;
+            if (owner != st->mpi_rank) continue;
+            size_t g_col0 = col_k + t * st->nb;
+            size_t w = (t * st->nb + st->nb <= B_k) ? st->nb : (B_k - t * st->nb);
+            double io0 = wall_time_sec();
+            rc = mod_ooc_read_all(fp, st->h_panel, N * w * sizeof(em_real_t));
+            st->time_ooc_io += (wall_time_sec() - io0);
+            if (rc != EM_OK) break;
+            local_mod_ooc_gemv_add(st->backend, N, w, st->h_panel,
+                                   x_global + g_col0, y_out);
+        }
+        fclose(fp);
+    }
+
+    rc = mod_ooc_sync_rc(st, rc);
+    if (rc != EM_OK) return rc;
+#ifdef EM_ENABLE_MPI
+    if (st->use_dist) {
+        rc = em_dist_allreduce_sum(y_out, N);
+    }
+#endif
+    return rc;
+}
+
+static int mod_ooc_solve_lu(mod_ooc_state_t *st, const em_real_t *rhs,
+                            em_real_t *x_out) {
+    size_t N = st->N;
+    memcpy(x_out, rhs, N * sizeof(em_real_t));
+    int rc = EM_OK;
+    char path[640];
+
+    /* Forward substitution: j = 0 .. num_slabs - 1 */
+    for (size_t j = 0; j < st->num_slabs && rc == EM_OK; ++j) {
+        size_t col_j = st->slab_col0[j];
+        size_t B_j = st->slab_width[j];
+        size_t loc_j = st->slab_loc_cols[j];
+
+        for (size_t c = 0; c < B_j; ++c) {
+            size_t r1 = col_j + c;
+            size_t r2 = col_j + (size_t)(st->ipiv_all[j][c] - 1);
+            if (r1 != r2) {
+                em_real_t tmp = x_out[r1];
+                x_out[r1] = x_out[r2];
+                x_out[r2] = tmp;
+            }
+        }
+
+        FILE *fp_j = NULL;
+        if (loc_j > 0) {
+            mod_ooc_slab_path(path, sizeof(path), st->ooc_dir, "lu", j, st->mpi_rank);
+            fp_j = fopen(path, "rb");
+            if (!fp_j) rc = EM_ERR_IO;
+        }
+        rc = mod_ooc_sync_rc(st, rc);
+        if (rc != EM_OK) {
+            if (fp_j) fclose(fp_j);
+            break;
+        }
+
+        size_t n_sub = (B_j + st->nb - 1) / st->nb;
+        for (size_t t = 0; t < n_sub && rc == EM_OK; ++t) {
+            size_t g_col0 = col_j + t * st->nb;
+            size_t w = (t * st->nb + st->nb <= B_j) ? st->nb : (B_j - t * st->nb);
+            int owner = st->use_dist ? (int)(t % (size_t)st->mpi_size) : 0;
+
+            if (st->mpi_rank == owner) {
+                size_t loc_col0 =
+                    (t / (size_t)(st->use_dist ? st->mpi_size : 1)) * st->nb;
+                double io0 = wall_time_sec();
+                rc = mod_ooc_read_panel_compact(fp_j, N, loc_col0, w, 0,
+                                                st->h_panel);
+                st->time_ooc_io += (wall_time_sec() - io0);
+            }
+            rc = mod_ooc_sync_rc(st, rc);
+            if (rc != EM_OK) break;
+
+            if (st->mpi_rank == owner) {
+                for (size_t c = 0; c < w; ++c) {
+                    size_t u = g_col0 + c;
+                    em_real_t yu = x_out[u];
+                    const em_real_t *col_u = st->h_panel + c * N;
+                    for (size_t r = u + 1; r < N; ++r) {
+                        x_out[r] -= col_u[r] * yu;
+                    }
+                }
+            }
+#ifdef EM_ENABLE_MPI
+            if (st->use_dist) {
+                rc = em_dist_ooc_bcast_vec(st->dist_ctx, x_out + g_col0,
+                                           N - g_col0, owner);
+            }
+#endif
+        }
+        if (fp_j) fclose(fp_j);
+    }
+
+    /* Back substitution: k = num_slabs - 1 down to 0 */
+    for (size_t k = st->num_slabs; k-- > 0 && rc == EM_OK;) {
+        size_t col_k = st->slab_col0[k];
+        size_t B_k = st->slab_width[k];
+        size_t loc_k = st->slab_loc_cols[k];
+
+        FILE *fp_k = NULL;
+        if (loc_k > 0) {
+            mod_ooc_slab_path(path, sizeof(path), st->ooc_dir, "lu", k, st->mpi_rank);
+            fp_k = fopen(path, "rb");
+            if (!fp_k) rc = EM_ERR_IO;
+        }
+        rc = mod_ooc_sync_rc(st, rc);
+        if (rc != EM_OK) {
+            if (fp_k) fclose(fp_k);
+            break;
+        }
+
+        size_t n_sub = (B_k + st->nb - 1) / st->nb;
+        for (size_t t = n_sub; t-- > 0 && rc == EM_OK;) {
+            size_t g_col0 = col_k + t * st->nb;
+            size_t w = (t * st->nb + st->nb <= B_k) ? st->nb : (B_k - t * st->nb);
+            int owner = st->use_dist ? (int)(t % (size_t)st->mpi_size) : 0;
+
+            if (st->mpi_rank == owner) {
+                size_t loc_col0 =
+                    (t / (size_t)(st->use_dist ? st->mpi_size : 1)) * st->nb;
+                double io0 = wall_time_sec();
+                rc = mod_ooc_read_panel_compact(fp_k, N, loc_col0, w, 0,
+                                                st->h_panel);
+                st->time_ooc_io += (wall_time_sec() - io0);
+            }
+            rc = mod_ooc_sync_rc(st, rc);
+            if (rc != EM_OK) break;
+
+            if (st->mpi_rank == owner) {
+                for (size_t c = w; c-- > 0;) {
+                    size_t u = g_col0 + c;
+                    const em_real_t *col_u = st->h_panel + c * N;
+                    em_real_t xu = x_out[u] / col_u[u];
+                    x_out[u] = xu;
+                    for (size_t r = 0; r < u; ++r) {
+                        x_out[r] -= col_u[r] * xu;
+                    }
+                }
+            }
+#ifdef EM_ENABLE_MPI
+            if (st->use_dist) {
+                rc = em_dist_ooc_bcast_vec(st->dist_ctx, x_out, g_col0 + w,
+                                           owner);
+            }
+#endif
+        }
+        if (fp_k) fclose(fp_k);
+    }
+
+    return rc;
+}
+
 int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
                  const em_source_t *src, const em_mod_config_t *cfg_in,
                  em_mod_solution_t *sol) {
@@ -1817,10 +2775,12 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
     size_t deg_count = (size_t)(I + 1);
     em_real_t c_a = EM_R(0.25) * (s * EM_MU0) * s;
     em_real_t c_b = EM_R(1.0) / EM_EPS0;
+    int use_ooc = (cfg.storage == EM_MOD_STORAGE_OUT_OF_CORE);
 
     int mpi_rank = 0;
     int mpi_size = 1;
     int use_dist = 0;
+    em_real_t *mv_tmp = NULL;
 #ifdef EM_ENABLE_MPI
     em_dist_get_rank_size(&mpi_rank, &mpi_size);
     if (cfg.backend == EM_LS_BACKEND_AUTO ||
@@ -1834,7 +2794,6 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
     em_real_t *beta_loc = NULL;
     em_real_t *Z_loc = NULL;
     em_real_t *gamma_march = NULL;
-    em_real_t *mv_tmp = NULL;
 #endif
     size_t obs_offset = use_dist ? (size_t)mpi_rank : 0;
     size_t obs_stride = use_dist ? (size_t)mpi_size : 1;
@@ -1849,10 +2808,39 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
     em_linsolver_t *solver = NULL;
     em_matop_t *op_alpha = NULL;
     em_matop_t *op_beta = NULL;
+    mod_ooc_state_t ooc;
+    memset(&ooc, 0, sizeof(ooc));
     int rc = EM_OK;
     double t0 = 0.0;
 
-    if (!use_dist) {
+    if (use_ooc) {
+        mv_tmp = (em_real_t *)malloc(N * sizeof(em_real_t));
+        if (!mv_tmp) rc = EM_ERR_ALLOC;
+#ifdef EM_ENABLE_MPI
+        if (rc == EM_OK && use_dist) {
+            gamma_march = (em_real_t *)malloc(N * sizeof(em_real_t));
+            if (!gamma_march) rc = EM_ERR_ALLOC;
+        }
+#endif
+        if (rc == EM_OK) {
+            rc = mod_ooc_build_and_factor(
+                g, b, &cfg, s, c_a, c_b, use_dist, mpi_rank, mpi_size, &ooc,
+                &sol->time_assemble_z, &sol->time_factorize);
+        }
+        if (rc != EM_OK) {
+            free(mv_tmp);
+#ifdef EM_ENABLE_MPI
+            free(gamma_march);
+#endif
+            free(Omega); free(u_all);
+            return rc;
+        }
+        sol->backend_used = ooc.backend_used;
+        sol->precision_used = EM_REAL_NAME;
+        sol->storage_used = "out_of_core";
+        sol->ooc_num_slabs = ooc.num_slabs;
+        sol->ooc_slab_cols = ooc.slab_cols;
+    } else if (!use_dist) {
         /* Single-node path: allocate full N x N matrices */
         em_real_t *alpha = (em_real_t *)malloc(N * N * sizeof(em_real_t));
         em_real_t *beta = (em_real_t *)malloc(N * N * sizeof(em_real_t));
@@ -1883,6 +2871,7 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
         sol->time_factorize = wall_time_sec() - t0;
         sol->backend_used = solver ? em_linsolver_backend_name(solver) : "none";
         sol->precision_used = EM_REAL_NAME;
+        sol->storage_used = "in_core";
 
         if (lrc != EM_LS_OK) {
             em_linsolver_destroy(solver);
@@ -1950,6 +2939,7 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
         sol->time_factorize = wall_time_sec() - t0;
         sol->backend_used = dist_ctx ? em_dist_backend_name(dist_ctx) : "none";
         sol->precision_used = EM_REAL_NAME;
+        sol->storage_used = "in_core";
 
         if (rc != EM_OK) {
             em_dist_destroy(dist_ctx);
@@ -1967,13 +2957,15 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
                                       cfg.quad_wire_near, Omega);
     sol->time_omega = wall_time_sec() - t0;
     if (rc != EM_OK) {
+        mod_ooc_destroy(&ooc, 1);
         em_linsolver_destroy(solver);
         em_matop_destroy(op_alpha);
         em_matop_destroy(op_beta);
+        free(mv_tmp);
 #ifdef EM_ENABLE_MPI
         em_dist_destroy(dist_ctx);
         free(alpha_loc); free(beta_loc);
-        free(gamma_march); free(mv_tmp);
+        free(gamma_march);
 #endif
         free(Omega);
         free(u_all);
@@ -2152,7 +3144,7 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
     }
 
 #ifdef EM_ENABLE_MPI
-    if (rc == EM_OK && use_dist) {
+    if (rc == EM_OK && use_dist && !use_ooc) {
         /* Upload alpha_loc/beta_loc AFTER march_cuda reserves its ~1 GiB VRAM */
         double t_ab = wall_time_sec();
         rc = em_dist_set_alpha_beta(dist_ctx, alpha_loc, beta_loc, cfg.verbose);
@@ -2209,13 +3201,15 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
         free(D_tri_soa); free(D_seg); free(e_junc); free(d_junc);
         free_junc_rings(jrings, b->num_junc);
         free(e_tilde); free(d_tilde); free(e_cur); free(d_cur); free(gamma);
+        mod_ooc_destroy(&ooc, 1);
         em_linsolver_destroy(solver);
         em_matop_destroy(op_alpha);
         em_matop_destroy(op_beta);
+        free(mv_tmp);
 #ifdef EM_ENABLE_MPI
         em_dist_destroy(dist_ctx);
         free(alpha_loc); free(beta_loc);
-        free(gamma_march); free(mv_tmp);
+        free(gamma_march);
 #endif
         free(Omega);
         free(u_all);
@@ -2244,7 +3238,17 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
                 e_tilde[n] = um2 + EM_R(2.0) * um1;
                 d_tilde[n] = um2 - EM_R(2.0) * um1;
             }
-            if (!use_dist) {
+            if (use_ooc) {
+                rc = mod_ooc_matvec(&ooc, "alpha", e_tilde, mv_tmp);
+                if (rc != EM_OK) break;
+                for (size_t n = 0; n < N; ++n) gamma[n] -= c_a * mv_tmp[n];
+                rc = mod_ooc_matvec(&ooc, "beta", d_tilde, mv_tmp);
+                if (rc != EM_OK) break;
+                for (size_t n = 0; n < N; ++n) gamma[n] -= c_b * mv_tmp[n];
+#ifdef EM_ENABLE_MPI
+                if (use_dist) memset(gamma_march, 0, N * sizeof(em_real_t));
+#endif
+            } else if (!use_dist) {
                 em_matop_matvec(op_alpha, -c_a, e_tilde, EM_R(1.0), gamma);
                 em_matop_matvec(op_beta, -c_b, d_tilde, EM_R(1.0), gamma);
             } else {
@@ -3003,9 +4007,18 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
 #endif
         }
 
-        /* 5d. Solve Z * u_{:,i} = gamma_{:,i} via pluggable or distributed solver */
+        /* 5d. Solve Z * u_{:,i} = gamma_{:,i} via OOC, pluggable, or distributed solver */
         em_real_t *u_i = u_all + (size_t)i * N;
-        if (!use_dist) {
+        if (use_ooc) {
+            rc = mod_ooc_solve_lu(&ooc, gamma, u_i);
+            if (rc != EM_OK) break;
+            if (cfg.verbose && mpi_rank == 0 &&
+                (i == 1 || (i % 10) == 0 || i == I)) {
+                printf("[em-mod-ooc] degree %d/%d (march elapsed %.1fs, ooc_io=%.1fs)\n",
+                       i, I, wall_time_sec() - t0, ooc.time_ooc_io);
+                fflush(stdout);
+            }
+        } else if (!use_dist) {
             int lrc = em_linsolver_solve(solver, gamma, u_i);
             if (lrc != EM_LS_OK) {
                 rc = EM_ERR_SOLVER;
@@ -3181,15 +4194,17 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
     free(e_cur);
     free(d_cur);
     free(gamma);
+    double t_ooc_io_final = ooc.time_ooc_io;
+    mod_ooc_destroy(&ooc, rc != EM_OK);
     em_linsolver_destroy(solver);
     em_matop_destroy(op_alpha);
     em_matop_destroy(op_beta);
+    free(mv_tmp);
 #ifdef EM_ENABLE_MPI
     em_dist_destroy(dist_ctx);
     free(alpha_loc);
     free(beta_loc);
     free(gamma_march);
-    free(mv_tmp);
 #endif
     free(Omega);
 
@@ -3202,20 +4217,32 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
     sol->max_degree = I;
     sol->s = s;
     sol->u = u_all;
+    sol->time_ooc_io = t_ooc_io_final;
 
     if (cfg.verbose && mpi_rank == 0) {
         printf("[em-mod] N=%zu (rwg=%zu, wire=%zu, junc=%zu), I=%d, s=%.6e, "
-               "precision=%s, backend=%s",
+               "precision=%s, storage=%s, backend=%s",
                N, b->num_rwg, b->num_wire, b->num_junc, I, (double)s,
-               sol->precision_used, sol->backend_used);
+               sol->precision_used, sol->storage_used ? sol->storage_used : "in_core",
+               sol->backend_used);
         if (use_dist) {
             printf(" (ranks=%d)", mpi_size);
         }
+        if (use_ooc) {
+            printf(" (slabs=%zu, B=%zu)", sol->ooc_num_slabs, sol->ooc_slab_cols);
+        }
         printf("\n");
-        printf("[em-mod] timing (s): assemble_Z=%.3f, factorize=%.3f, "
-               "omega=%.3f, march=%.3f\n",
-               sol->time_assemble_z, sol->time_factorize, sol->time_omega,
-               sol->time_march);
+        if (use_ooc) {
+            printf("[em-mod] timing (s): assemble_Z=%.3f, factorize=%.3f, "
+                   "omega=%.3f, march=%.3f (ooc_io=%.3f)\n",
+                   sol->time_assemble_z, sol->time_factorize, sol->time_omega,
+                   sol->time_march, sol->time_ooc_io);
+        } else {
+            printf("[em-mod] timing (s): assemble_Z=%.3f, factorize=%.3f, "
+                   "omega=%.3f, march=%.3f\n",
+                   sol->time_assemble_z, sol->time_factorize, sol->time_omega,
+                   sol->time_march);
+        }
         fflush(stdout);
     }
 

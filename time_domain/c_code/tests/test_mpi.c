@@ -57,13 +57,33 @@ static int run_case(const char *name, const char *msh_path, int is_wire_port,
     em_mod_config_default(&cfg_dist);
     cfg_dist.max_degree = max_deg;
     cfg_dist.backend = EM_LS_BACKEND_CUDA;
+    cfg_dist.storage = EM_MOD_STORAGE_IN_CORE;
     cfg_dist.verbose = (rank == 0) ? 1 : 0;
 
     em_mod_solution_t sol_dist;
     rc = em_mod_solve(&geom, &basis, &src, &cfg_dist, &sol_dist);
     if (rc != EM_OK) {
-        fprintf(stderr, "[rank %d] [FAIL] %s: distributed solve rc=%d\n",
+        fprintf(stderr, "[rank %d] [FAIL] %s: distributed in-core solve rc=%d\n",
                 rank, name, rc);
+        em_source_free(&src);
+        em_basis_free(&basis);
+        em_geom_free(&geom);
+        return 1;
+    }
+
+    /* Multi-VM GPU Out-of-Core check (B=20 forces multiple slabs across ranks) */
+    em_mod_config_t cfg_ooc = cfg_dist;
+    cfg_ooc.storage = EM_MOD_STORAGE_OUT_OF_CORE;
+    cfg_ooc.ooc_dir = "/tmp/em_mod_ooc_mpi_test";
+    cfg_ooc.ooc_slab_cols = 20;
+    cfg_ooc.ooc_keep_files = 0;
+
+    em_mod_solution_t sol_ooc;
+    rc = em_mod_solve(&geom, &basis, &src, &cfg_ooc, &sol_ooc);
+    if (rc != EM_OK) {
+        fprintf(stderr, "[rank %d] [FAIL] %s: distributed OOC solve rc=%d\n",
+                rank, name, rc);
+        em_mod_solution_free(&sol_dist);
         em_source_free(&src);
         em_basis_free(&basis);
         em_geom_free(&geom);
@@ -76,6 +96,7 @@ static int run_case(const char *name, const char *msh_path, int is_wire_port,
         em_mod_config_default(&cfg_ref);
         cfg_ref.max_degree = max_deg;
         cfg_ref.backend = EM_LS_BACKEND_CPU;
+        cfg_ref.storage = EM_MOD_STORAGE_IN_CORE;
         cfg_ref.verbose = 0;
 
         em_mod_solution_t sol_ref;
@@ -85,16 +106,20 @@ static int run_case(const char *name, const char *msh_path, int is_wire_port,
             failed = 1;
         } else {
             size_t tot = sol_dist.num_basis * (size_t)(sol_dist.max_degree + 1);
-            double err = rel_l2_diff(sol_ref.u, sol_dist.u, tot);
+            double err_ic = rel_l2_diff(sol_ref.u, sol_dist.u, tot);
+            double err_ooc = rel_l2_diff(sol_ref.u, sol_ooc.u, tot);
             double tol = (sizeof(em_real_t) == 4) ? 5e-4 : 1e-11;
-            if (!(err < tol)) {
+            if (!(err_ic < tol) || !(err_ooc < tol)) {
                 fprintf(stderr,
-                        "[FAIL] %s (ranks=%d, N=%zu): dist vs CPU rel_L2 = %.3e >= %.1e\n",
-                        name, nranks, sol_dist.num_basis, err, tol);
+                        "[FAIL] %s (ranks=%d, N=%zu): ic=%.3e ooc=%.3e >= %.1e\n",
+                        name, nranks, sol_dist.num_basis, err_ic, err_ooc, tol);
                 failed = 1;
             } else {
-                printf("  [PASS] %s (ranks=%d, N=%zu, backend=%s): dist vs CPU rel_L2 = %.3e\n",
-                       name, nranks, sol_dist.num_basis, sol_dist.backend_used, err);
+                printf("  [PASS] %s (ranks=%d, N=%zu): in-core=%s (rel_L2=%.3e), "
+                       "ooc=%s slabs=%zu (rel_L2=%.3e)\n",
+                       name, nranks, sol_dist.num_basis, sol_dist.backend_used,
+                       err_ic, sol_ooc.backend_used, sol_ooc.ooc_num_slabs,
+                       err_ooc);
             }
             em_mod_solution_free(&sol_ref);
         }
@@ -103,6 +128,7 @@ static int run_case(const char *name, const char *msh_path, int is_wire_port,
 #ifdef EM_ENABLE_MPI
     MPI_Bcast(&failed, 1, MPI_INT, 0, MPI_COMM_WORLD);
 #endif
+    em_mod_solution_free(&sol_ooc);
     em_mod_solution_free(&sol_dist);
     em_source_free(&src);
     em_basis_free(&basis);

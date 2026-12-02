@@ -85,12 +85,26 @@ mpirun --hostfile hosts.txt -np 2 --map-by ppr:1:node \
 
 ## CLI Usage
 
-All simulation parameters (`mesh`, `wire_radius`, `source`, `waveform`, `max_degree`, `scale_s`, `solver`, `threads`, `verbose`, and output paths/time grid) are configured in a `.cfg` file (see `examples/plate/planewave.cfg`, `examples/monopole_plate/wire_port.cfg`, and `examples/boeing_737/planewave.cfg`). Run from `time_domain/`:
+All simulation parameters (`mesh`, `wire_radius`, `source`, `waveform`, `max_degree`, `scale_s`, `solver`, `storage`, `threads`, `verbose`, and output paths/time grid) are configured in a `.cfg` file (see `examples/plate/planewave.cfg`, `examples/monopole_plate/wire_port.cfg`, and `examples/boeing_737/planewave.cfg`). Run from `time_domain/`:
 
 ```bash
 ./c_code/build/em_mod examples/plate/planewave.cfg
 ./c_code/build/em_mod --config examples/monopole_plate/wire_port.cfg
 ```
+
+### In-Core vs. Out-of-Core Matrix Storage (`storage = in_core | out_of_core`)
+
+To solve large RWG / wire / junction TD-EFIE problems whose dense matrices ($\alpha$, $\beta$, and $Z = c_a\alpha + c_b\beta$) exceed available RAM or GPU VRAM, enable disk-backed **Left-Looking Slab Out-of-Core LU** in the `.cfg` file:
+
+```ini
+storage         = out_of_core        # in_core (default) | out_of_core
+ooc_dir         = /tmp/em_mod_ooc    # fast local scratch / NVMe directory for slab files
+ooc_max_mem_gib = 6.0                # per-rank active slab budget in GiB (auto-sizes slab width B)
+# ooc_slab_cols = 8192               # optional explicit slab width B (overrides ooc_max_mem_gib)
+ooc_keep_files  = 0                  # 0 = auto-delete slab files after solve (default), 1 = keep
+```
+
+In `out_of_core` mode, $\alpha$, $\beta$, and the LU factors of $Z$ are partitioned into vertical column slabs on local disk (`1 x nranks` across MPI ranks). After left-looking slab LU completes, GPU factorization buffers are released so CUDA marching (`em_march_cuda`) gets full GPU VRAM while $\alpha$/$\beta$ matvecs and forward/back substitutions stream sequentially from disk.
 
 Downstream scattering pattern / visualization tools reconstruct basis current weights directly from the output Laguerre weights $u_{n,i}$:
 $$I_n(t) = \frac{s}{2}\sum_{j=0}^{I} u_{n,j}\big(\phi_j(st) - \phi_{j+2}(st)\big), \qquad \phi_j(x) = e^{-x/2} L_j(x).$$

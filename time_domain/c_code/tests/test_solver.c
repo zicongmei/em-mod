@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #if EM_USE_FLOAT
 #define TOL_SYM    1.0e-5
@@ -438,6 +439,92 @@ int main(void) {
     remove(tim_p);
     printf("  [PASS] Basis-weight CSV/binary (real_bytes=%zu)/time-domain export\n",
            sizeof(em_real_t));
+
+    /* 7. Out-of-Core (OOC) disk-backed left-looking slab LU + disk alpha/beta matvec
+     *    on BOTH mixed RWG+Wire+Junction (N=11) AND pure-RWG 6x6 plate (N=96) */
+    {
+        char ooc_dir[128];
+        snprintf(ooc_dir, sizeof(ooc_dir), "/tmp/em_mod_ooc_test_%ld",
+                 (long)getpid());
+        size_t mix_widths[] = {3, 5};
+        em_ls_backend_t backends[] = {EM_LS_BACKEND_AUTO, EM_LS_BACKEND_CPU};
+        for (size_t bi = 0; bi < 2; ++bi) {
+            for (size_t si = 0; si < 2; ++si) {
+                em_mod_config_t ocfg = cfg;
+                ocfg.storage = EM_MOD_STORAGE_OUT_OF_CORE;
+                ocfg.backend = backends[bi];
+                ocfg.ooc_dir = ooc_dir;
+                ocfg.ooc_slab_cols = mix_widths[si];
+                ocfg.ooc_keep_files = 0;
+
+                em_mod_solution_t sol_ooc;
+                assert(em_mod_solve(&g, &b, &src_pw, &ocfg, &sol_ooc) == EM_OK);
+                assert(strcmp(sol_ooc.storage_used, "out_of_core") == 0);
+                size_t exp_slabs =
+                    (b.num_total + mix_widths[si] - 1) / mix_widths[si];
+                assert(sol_ooc.ooc_num_slabs == exp_slabs);
+
+                double err2 = 0.0, ref2 = 0.0;
+                size_t tot = (size_t)(ocfg.max_degree + 1) * b.num_total;
+                for (size_t k = 0; k < tot; ++k) {
+                    double d = (double)sol_ooc.u[k] - (double)sol_fused.u[k];
+                    err2 += d * d;
+                    ref2 += (double)sol_fused.u[k] * (double)sol_fused.u[k];
+                }
+                double rel = (ref2 > 0.0) ? sqrt(err2 / ref2) : sqrt(err2);
+                assert(rel < TOL_FUSED);
+
+                char fpath[256];
+                snprintf(fpath, sizeof(fpath), "%s/mod_lu_s0_r0.bin", ooc_dir);
+                assert(access(fpath, F_OK) != 0);
+                snprintf(fpath, sizeof(fpath), "%s/mod_alpha_s0_r0.bin", ooc_dir);
+                assert(access(fpath, F_OK) != 0);
+
+                printf("  [PASS] OOC mixed RWG+Wire+Junc (N=%zu, B=%zu, slabs=%zu, %s): rel_L2=%.3e\n",
+                       b.num_total, mix_widths[si], sol_ooc.ooc_num_slabs,
+                       sol_ooc.backend_used, rel);
+                em_mod_solution_free(&sol_ooc);
+            }
+        }
+
+        /* Pure-RWG 6x6 plate (N=96, multi-slab unaligned B=20 -> 5 slabs) */
+        em_geom_t gp;
+        assert(em_geom_make_plate(EM_R(1.0), EM_R(1.0), 6, 6, EM_R(0.0), &gp) == EM_OK);
+        em_basis_set_t bp;
+        assert(em_basis_build(&gp, &bp) == EM_OK);
+
+        em_mod_config_t pcfg;
+        em_mod_config_default(&pcfg);
+        pcfg.max_degree = 12;
+        pcfg.verbose = 0;
+
+        em_mod_solution_t sp_ref, sp_ooc;
+        assert(em_mod_solve(&gp, &bp, &src_pw, &pcfg, &sp_ref) == EM_OK);
+
+        pcfg.storage = EM_MOD_STORAGE_OUT_OF_CORE;
+        pcfg.ooc_dir = ooc_dir;
+        pcfg.ooc_slab_cols = 20;
+        pcfg.ooc_keep_files = 0;
+        assert(em_mod_solve(&gp, &bp, &src_pw, &pcfg, &sp_ooc) == EM_OK);
+
+        double err2 = 0.0, ref2 = 0.0;
+        size_t tot = (size_t)(pcfg.max_degree + 1) * bp.num_total;
+        for (size_t k = 0; k < tot; ++k) {
+            double d = (double)sp_ooc.u[k] - (double)sp_ref.u[k];
+            err2 += d * d;
+            ref2 += (double)sp_ref.u[k] * (double)sp_ref.u[k];
+        }
+        double rel = (ref2 > 0.0) ? sqrt(err2 / ref2) : sqrt(err2);
+        assert(rel < TOL_FUSED);
+        printf("  [PASS] OOC 6x6 RWG plate (N=%zu, B=20, slabs=%zu, %s): rel_L2=%.3e\n",
+               bp.num_total, sp_ooc.ooc_num_slabs, sp_ooc.backend_used, rel);
+
+        em_mod_solution_free(&sp_ref);
+        em_mod_solution_free(&sp_ooc);
+        em_basis_free(&bp);
+        em_geom_free(&gp);
+        (void)rmdir(ooc_dir);
+    }
 
     free(u_naive);
     em_mod_solution_free(&sol_fused);

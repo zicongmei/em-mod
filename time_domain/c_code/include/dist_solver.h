@@ -62,6 +62,56 @@ const char *em_dist_backend_name(const em_dist_ctx_t *ctx);
 
 void em_dist_destroy(em_dist_ctx_t *ctx);
 
+/*
+ * Multi-VM GPU Out-of-Core Left-Looking Real Slab LU Context (1 x nranks grid)
+ * for Time-Domain RWG/Wire/Junction MOD.
+ */
+typedef struct em_dist_ooc_ctx em_dist_ooc_ctx_t;
+
+size_t em_dist_ooc_numroc(size_t n, size_t nb, int rank, int nranks);
+
+int em_dist_ooc_create(size_t N, size_t max_slab_cols, size_t nb, int verbose,
+                       em_dist_ooc_ctx_t **out_ctx);
+
+int em_dist_ooc_upload_slab(em_dist_ooc_ctx_t *ctx,
+                            const em_real_t *h_slab_loc,
+                            size_t loc_cols);
+
+int em_dist_ooc_apply_pivots(em_dist_ooc_ctx_t *ctx,
+                             size_t loc_cols,
+                             size_t col_offset,
+                             size_t n_pivs,
+                             const int64_t *h_ipiv_1based);
+
+int em_dist_ooc_update_panel(em_dist_ooc_ctx_t *ctx,
+                             size_t loc_cols,
+                             size_t g_col0,
+                             size_t w,
+                             int owner_rank,
+                             const em_real_t *h_panel_owner);
+
+int em_dist_ooc_factor_panel(em_dist_ooc_ctx_t *ctx,
+                             size_t col_offset,
+                             size_t slab_cols,
+                             size_t loc_cols,
+                             int64_t *h_ipiv_out);
+
+int em_dist_ooc_download_slab(em_dist_ooc_ctx_t *ctx,
+                              em_real_t *h_slab_loc,
+                              size_t loc_cols);
+
+/* Free GPU factorization buffers before CUDA marching so marching gets full VRAM. */
+void em_dist_ooc_release_factor_gpu(em_dist_ooc_ctx_t *ctx);
+
+int em_dist_ooc_bcast_vec(em_dist_ooc_ctx_t *ctx,
+                          em_real_t *vec,
+                          size_t count,
+                          int root_rank);
+
+int em_dist_ooc_sync_rc(em_dist_ooc_ctx_t *ctx, int local_rc);
+
+void em_dist_ooc_destroy(em_dist_ooc_ctx_t *ctx);
+
 #endif /* EM_ENABLE_MPI */
 
 #ifdef __cplusplus

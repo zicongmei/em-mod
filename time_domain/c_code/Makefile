@@ -48,6 +48,11 @@ ifdef PRECISION
 endif
 override CFLAGS += $(PREC_FLAGS)
 
+LS_LINK_LIBS := $(shell $(MAKE) -s -C $(LINSOLVE_DIR) $(LS_MAKE_FLAGS) print-libs)
+ifneq ($(findstring lapack,$(LS_LINK_LIBS)),)
+  override CFLAGS += -DEM_MOD_ENABLE_LAPACK
+endif
+
 CUDA_HOME       ?= /usr/local/cuda
 CUSOLVERMP_HOME ?= /usr
 NCCL_HOME       ?= /usr

@@ -16,12 +16,18 @@
 
 #if EM_USE_FLOAT
 #define EM_MPI_REAL     MPI_FLOAT
+#define EM_NCCL_REAL    ncclFloat32
 #define EM_CUDA_DTYPE   CUDA_R_32F
 #define EM_CUBLAS_GEMV  cublasSgemv
+#define EM_CUBLAS_TRSM  cublasStrsm
+#define EM_CUBLAS_GEMM  cublasSgemm
 #else
 #define EM_MPI_REAL     MPI_DOUBLE
+#define EM_NCCL_REAL    ncclFloat64
 #define EM_CUDA_DTYPE   CUDA_R_64F
 #define EM_CUBLAS_GEMV  cublasDgemv
+#define EM_CUBLAS_TRSM  cublasDtrsm
+#define EM_CUBLAS_GEMM  cublasDgemm
 #endif
 
 struct em_dist_ctx {
@@ -429,7 +435,9 @@ int em_dist_factorize_z(em_dist_ctx_t *ctx, const em_real_t *h_Z_loc) {
             return EM_ERR_SOLVER;
         }
     }
-    size_t ipiv_elems = ctx->lay.loc_m + ctx->lay.mb;
+    size_t ipiv_r = ctx->lay.loc_m + ctx->lay.mb;
+    size_t ipiv_c = ctx->lay.loc_n + ctx->lay.nb;
+    size_t ipiv_elems = (ipiv_r > ipiv_c) ? ipiv_r : ipiv_c;
     if (ipiv_elems < 1) ipiv_elems = 1;
     if (cudaMalloc(&ctx->d_ipiv, ipiv_elems * sizeof(int64_t)) != cudaSuccess) {
         return EM_ERR_ALLOC;
@@ -737,6 +745,453 @@ int em_dist_barrier(void) {
 const char *em_dist_backend_name(const em_dist_ctx_t *ctx) {
     (void)ctx;
     return "cuda+mpi+cusolverMp";
+}
+
+/* ============================================================================
+ * Multi-VM GPU Out-of-Core Left-Looking Real Slab LU (1 x nranks grid)
+ * ============================================================================ */
+
+__global__ static void kernel_mod_ooc_laswp(em_real_t *A, size_t N,
+                                            size_t loc_cols, size_t col_offset,
+                                            size_t n_pivs,
+                                            const int64_t *ipiv) {
+    size_t col = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    if (col >= loc_cols) return;
+    em_real_t *col_ptr = A + col * N;
+    for (size_t c = 0; c < n_pivs; ++c) {
+        size_t r1 = col_offset + c;
+        size_t r2 = col_offset + (size_t)(ipiv[c] - 1);
+        if (r1 != r2) {
+            em_real_t tmp = col_ptr[r1];
+            col_ptr[r1] = col_ptr[r2];
+            col_ptr[r2] = tmp;
+        }
+    }
+}
+
+struct em_dist_ooc_ctx {
+    size_t N;
+    size_t max_slab_cols;
+    size_t max_loc_cols;
+    size_t nb;
+    int rank;
+    int nranks;
+    int device_id;
+    MPI_Comm comm;
+    cudaStream_t stream;
+    ncclComm_t nccl_comm;
+    cublasHandle_t cublas_handle;
+    cusolverMpHandle_t mp_handle;
+    cusolverMpGrid_t grid;
+
+    em_real_t *d_slab;  /* N x max_loc_cols */
+    em_real_t *d_panel; /* N x nb */
+    int64_t *d_ipiv;    /* N + nb */
+    int *d_info;
+
+    void *d_work;
+    size_t d_ws_cap;
+    void *h_work;
+    size_t h_ws_cap;
+};
+
+size_t em_dist_ooc_numroc(size_t n, size_t nb, int rank, int nranks) {
+    return calc_numroc(n, nb, rank, nranks);
+}
+
+void em_dist_ooc_release_factor_gpu(em_dist_ooc_ctx_t *ctx) {
+    if (!ctx) return;
+    if (ctx->stream) cudaStreamSynchronize(ctx->stream);
+    if (ctx->d_work) { cudaFree(ctx->d_work); ctx->d_work = NULL; ctx->d_ws_cap = 0; }
+    if (ctx->d_info) { cudaFree(ctx->d_info); ctx->d_info = NULL; }
+    if (ctx->d_ipiv) { cudaFree(ctx->d_ipiv); ctx->d_ipiv = NULL; }
+    if (ctx->d_panel) { cudaFree(ctx->d_panel); ctx->d_panel = NULL; }
+    if (ctx->d_slab) { cudaFree(ctx->d_slab); ctx->d_slab = NULL; }
+    free(ctx->h_work); ctx->h_work = NULL; ctx->h_ws_cap = 0;
+    if (ctx->grid) { cusolverMpDestroyGrid(ctx->grid); ctx->grid = NULL; }
+    if (ctx->mp_handle) { cusolverMpDestroy(ctx->mp_handle); ctx->mp_handle = NULL; }
+    if (ctx->cublas_handle) { cublasDestroy(ctx->cublas_handle); ctx->cublas_handle = NULL; }
+    if (ctx->nccl_comm) { ncclCommDestroy(ctx->nccl_comm); ctx->nccl_comm = NULL; }
+    if (ctx->stream) { cudaStreamDestroy(ctx->stream); ctx->stream = NULL; }
+}
+
+void em_dist_ooc_destroy(em_dist_ooc_ctx_t *ctx) {
+    if (!ctx) return;
+    em_dist_ooc_release_factor_gpu(ctx);
+    if (ctx->comm != MPI_COMM_NULL && ctx->comm != MPI_COMM_WORLD) {
+        MPI_Comm_free(&ctx->comm);
+    }
+    free(ctx);
+}
+
+int em_dist_ooc_create(size_t N, size_t max_slab_cols, size_t nb, int verbose,
+                       em_dist_ooc_ctx_t **out_ctx) {
+    if (!out_ctx || N == 0 || max_slab_cols == 0 || nb == 0) {
+        return EM_ERR_INVALID_ARG;
+    }
+    *out_ctx = NULL;
+
+    em_dist_ooc_ctx_t *ctx = (em_dist_ooc_ctx_t *)calloc(1, sizeof(*ctx));
+    if (!ctx) return EM_ERR_ALLOC;
+    ctx->N = N;
+    ctx->max_slab_cols = max_slab_cols;
+    ctx->nb = nb;
+    ctx->comm = MPI_COMM_NULL;
+
+    if (MPI_Comm_dup(MPI_COMM_WORLD, &ctx->comm) != MPI_SUCCESS) {
+        free(ctx);
+        return EM_ERR_SOLVER;
+    }
+    MPI_Comm_rank(ctx->comm, &ctx->rank);
+    MPI_Comm_size(ctx->comm, &ctx->nranks);
+    ctx->max_loc_cols = calc_numroc(max_slab_cols, nb, ctx->rank, ctx->nranks);
+
+    MPI_Comm local_comm = MPI_COMM_NULL;
+    int local_rank = 0;
+    MPI_Comm_split_type(ctx->comm, MPI_COMM_TYPE_SHARED, ctx->rank,
+                        MPI_INFO_NULL, &local_comm);
+    MPI_Comm_rank(local_comm, &local_rank);
+    MPI_Comm_free(&local_comm);
+
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        em_dist_ooc_destroy(ctx);
+        return EM_ERR_SOLVER;
+    }
+    ctx->device_id = local_rank % dev_count;
+    if (cudaSetDevice(ctx->device_id) != cudaSuccess ||
+        cudaStreamCreate(&ctx->stream) != cudaSuccess) {
+        em_dist_ooc_destroy(ctx);
+        return EM_ERR_SOLVER;
+    }
+
+    ncclUniqueId nid;
+    if (ctx->rank == 0 && ncclGetUniqueId(&nid) != ncclSuccess) {
+        em_dist_ooc_destroy(ctx);
+        return EM_ERR_SOLVER;
+    }
+    MPI_Bcast(&nid, (int)sizeof(nid), MPI_BYTE, 0, ctx->comm);
+    if (ncclCommInitRank(&ctx->nccl_comm, ctx->nranks, nid, ctx->rank) !=
+        ncclSuccess) {
+        em_dist_ooc_destroy(ctx);
+        return EM_ERR_SOLVER;
+    }
+
+    if (cublasCreate(&ctx->cublas_handle) != CUBLAS_STATUS_SUCCESS ||
+        cublasSetStream(ctx->cublas_handle, ctx->stream) != CUBLAS_STATUS_SUCCESS ||
+        cusolverMpCreate(&ctx->mp_handle, ctx->device_id, ctx->stream) !=
+            CUSOLVER_STATUS_SUCCESS ||
+        cusolverMpCreateDeviceGrid(ctx->mp_handle, &ctx->grid, ctx->nccl_comm,
+                                   1, ctx->nranks,
+                                   CUSOLVERMP_GRID_MAPPING_COL_MAJOR) !=
+            CUSOLVER_STATUS_SUCCESS) {
+        em_dist_ooc_destroy(ctx);
+        return EM_ERR_SOLVER;
+    }
+
+    size_t slab_elems = N * (ctx->max_loc_cols > 0 ? ctx->max_loc_cols : 1);
+    size_t panel_elems = N * nb;
+    size_t ipiv_elems = N + nb;
+    size_t slab_bytes = slab_elems * sizeof(em_real_t);
+    size_t panel_bytes = panel_elems * sizeof(em_real_t);
+
+    if (cudaMalloc(&ctx->d_slab, slab_bytes) != cudaSuccess ||
+        cudaMalloc(&ctx->d_panel, panel_bytes) != cudaSuccess ||
+        cudaMalloc(&ctx->d_ipiv, ipiv_elems * sizeof(int64_t)) != cudaSuccess ||
+        cudaMalloc(&ctx->d_info, sizeof(int)) != cudaSuccess) {
+        fprintf(stderr,
+                "[em-mod-ooc rank %d] Error: cudaMalloc failed (slab=%.1f MiB, panel=%.1f MiB)\n",
+                ctx->rank, (double)slab_bytes / (1024.0 * 1024.0),
+                (double)panel_bytes / (1024.0 * 1024.0));
+        em_dist_ooc_destroy(ctx);
+        return EM_ERR_ALLOC;
+    }
+
+    cusolverMpMatrixDescriptor_t desc0 = NULL;
+    if (cusolverMpCreateMatrixDesc(
+            &desc0, ctx->grid, EM_CUDA_DTYPE,
+            (int64_t)N, (int64_t)max_slab_cols,
+            (int64_t)nb, (int64_t)nb, 0, 0, (int64_t)N) != CUSOLVER_STATUS_SUCCESS) {
+        em_dist_ooc_destroy(ctx);
+        return EM_ERR_SOLVER;
+    }
+    size_t d_ws = 0, h_ws = 0;
+    cusolverStatus_t st = cusolverMpGetrf_bufferSize(
+        ctx->mp_handle, (int64_t)N, (int64_t)max_slab_cols,
+        ctx->d_slab, 1, 1, desc0, ctx->d_ipiv, EM_CUDA_DTYPE, &d_ws, &h_ws);
+    cusolverMpDestroyMatrixDesc(desc0);
+    if (st != CUSOLVER_STATUS_SUCCESS) {
+        em_dist_ooc_destroy(ctx);
+        return EM_ERR_SOLVER;
+    }
+    if (d_ws > 0) {
+        if (cudaMalloc(&ctx->d_work, d_ws) != cudaSuccess) {
+            em_dist_ooc_destroy(ctx);
+            return EM_ERR_ALLOC;
+        }
+        ctx->d_ws_cap = d_ws;
+    }
+    if (h_ws > 0) {
+        ctx->h_work = malloc(h_ws);
+        if (!ctx->h_work) {
+            em_dist_ooc_destroy(ctx);
+            return EM_ERR_ALLOC;
+        }
+        ctx->h_ws_cap = h_ws;
+    }
+
+    if (verbose) {
+        size_t free_vram = 0, total_vram = 0;
+        cudaMemGetInfo(&free_vram, &total_vram);
+        size_t used_vram = total_vram - free_vram;
+        double used_pct = (total_vram > 0)
+                              ? (100.0 * (double)used_vram / (double)total_vram)
+                              : 0.0;
+        printf("[em-mod-ooc rank %d/%d] grid=1x%d, nb=%zu, slab_max=%zux%zu "
+               "(d_slab=%.1f MiB, d_panel=%.1f MiB, work=%.1f MiB), "
+               "vram_used=%.1f/%.1f MiB (%.1f%%)\n",
+               ctx->rank, ctx->nranks, ctx->nranks, nb, N, ctx->max_loc_cols,
+               (double)slab_bytes / (1024.0 * 1024.0),
+               (double)panel_bytes / (1024.0 * 1024.0),
+               (double)ctx->d_ws_cap / (1024.0 * 1024.0),
+               (double)used_vram / (1024.0 * 1024.0),
+               (double)total_vram / (1024.0 * 1024.0), used_pct);
+        fflush(stdout);
+    }
+
+    *out_ctx = ctx;
+    return EM_OK;
+}
+
+int em_dist_ooc_upload_slab(em_dist_ooc_ctx_t *ctx,
+                            const em_real_t *h_slab_loc,
+                            size_t loc_cols) {
+    if (!ctx || !h_slab_loc) return EM_ERR_INVALID_ARG;
+    if (loc_cols == 0) return EM_OK;
+    if (cudaMemcpyAsync(ctx->d_slab, h_slab_loc,
+                        ctx->N * loc_cols * sizeof(em_real_t),
+                        cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
+        cudaStreamSynchronize(ctx->stream) != cudaSuccess) {
+        return EM_ERR_SOLVER;
+    }
+    return EM_OK;
+}
+
+int em_dist_ooc_apply_pivots(em_dist_ooc_ctx_t *ctx,
+                             size_t loc_cols,
+                             size_t col_offset,
+                             size_t n_pivs,
+                             const int64_t *h_ipiv_1based) {
+    if (!ctx || !h_ipiv_1based) return EM_ERR_INVALID_ARG;
+    if (loc_cols == 0 || n_pivs == 0) return EM_OK;
+    if (cudaMemcpyAsync(ctx->d_ipiv, h_ipiv_1based, n_pivs * sizeof(int64_t),
+                        cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
+        return EM_ERR_SOLVER;
+    }
+    int threads = 256;
+    int blocks = (int)((loc_cols + (size_t)threads - 1) / (size_t)threads);
+    kernel_mod_ooc_laswp<<<blocks, threads, 0, ctx->stream>>>(
+        ctx->d_slab, ctx->N, loc_cols, col_offset, n_pivs, ctx->d_ipiv);
+    return (cudaGetLastError() == cudaSuccess) ? EM_OK : EM_ERR_SOLVER;
+}
+
+int em_dist_ooc_update_panel(em_dist_ooc_ctx_t *ctx,
+                             size_t loc_cols,
+                             size_t g_col0,
+                             size_t w,
+                             int owner_rank,
+                             const em_real_t *h_panel_owner) {
+    if (!ctx || w == 0 || g_col0 + w > ctx->N) return EM_ERR_INVALID_ARG;
+    size_t rows = ctx->N - g_col0;
+
+    if (ctx->rank == owner_rank) {
+        if (!h_panel_owner) return EM_ERR_INVALID_ARG;
+        if (cudaMemcpyAsync(ctx->d_panel, h_panel_owner,
+                            rows * w * sizeof(em_real_t),
+                            cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
+            cudaStreamSynchronize(ctx->stream) != cudaSuccess) {
+            return EM_ERR_SOLVER;
+        }
+    }
+
+    if (ncclBroadcast(ctx->d_panel, ctx->d_panel, rows * w, EM_NCCL_REAL,
+                      owner_rank, ctx->nccl_comm, ctx->stream) != ncclSuccess) {
+        return EM_ERR_SOLVER;
+    }
+
+    if (loc_cols > 0) {
+        em_real_t one = EM_R(1.0);
+        em_real_t neg_one = EM_R(-1.0);
+
+        cublasStatus_t cst = EM_CUBLAS_TRSM(
+            ctx->cublas_handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER,
+            CUBLAS_OP_N, CUBLAS_DIAG_UNIT,
+            (int)w, (int)loc_cols, &one,
+            ctx->d_panel, (int)rows,
+            ctx->d_slab + g_col0, (int)ctx->N);
+        if (cst != CUBLAS_STATUS_SUCCESS) return EM_ERR_SOLVER;
+
+        size_t rem_rows = rows - w;
+        if (rem_rows > 0) {
+            cst = EM_CUBLAS_GEMM(
+                ctx->cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                (int)rem_rows, (int)loc_cols, (int)w,
+                &neg_one,
+                ctx->d_panel + w, (int)rows,
+                ctx->d_slab + g_col0, (int)ctx->N,
+                &one,
+                ctx->d_slab + g_col0 + w, (int)ctx->N);
+            if (cst != CUBLAS_STATUS_SUCCESS) return EM_ERR_SOLVER;
+        }
+    }
+
+    return EM_OK;
+}
+
+int em_dist_ooc_factor_panel(em_dist_ooc_ctx_t *ctx,
+                             size_t col_offset,
+                             size_t slab_cols,
+                             size_t loc_cols,
+                             int64_t *h_ipiv_out) {
+    if (!ctx || !h_ipiv_out || col_offset + slab_cols > ctx->N) {
+        return EM_ERR_INVALID_ARG;
+    }
+    (void)loc_cols;
+    size_t M_k = ctx->N - col_offset;
+
+    cusolverMpMatrixDescriptor_t descP = NULL;
+    if (cusolverMpCreateMatrixDesc(
+            &descP, ctx->grid, EM_CUDA_DTYPE,
+            (int64_t)M_k, (int64_t)slab_cols,
+            (int64_t)ctx->nb, (int64_t)ctx->nb,
+            0, 0, (int64_t)ctx->N) != CUSOLVER_STATUS_SUCCESS) {
+        return EM_ERR_SOLVER;
+    }
+
+    size_t d_ws = 0, h_ws = 0;
+    cusolverStatus_t st = cusolverMpGetrf_bufferSize(
+        ctx->mp_handle, (int64_t)M_k, (int64_t)slab_cols,
+        ctx->d_slab + col_offset, 1, 1, descP, ctx->d_ipiv, EM_CUDA_DTYPE,
+        &d_ws, &h_ws);
+    if (st != CUSOLVER_STATUS_SUCCESS) {
+        cusolverMpDestroyMatrixDesc(descP);
+        return EM_ERR_SOLVER;
+    }
+
+    if (d_ws > ctx->d_ws_cap) {
+        if (ctx->d_work) cudaFree(ctx->d_work);
+        ctx->d_work = NULL;
+        ctx->d_ws_cap = 0;
+        if (cudaMalloc(&ctx->d_work, d_ws) != cudaSuccess) {
+            cusolverMpDestroyMatrixDesc(descP);
+            return EM_ERR_ALLOC;
+        }
+        ctx->d_ws_cap = d_ws;
+    }
+    if (h_ws > ctx->h_ws_cap) {
+        void *nw = realloc(ctx->h_work, h_ws);
+        if (!nw) {
+            cusolverMpDestroyMatrixDesc(descP);
+            return EM_ERR_ALLOC;
+        }
+        ctx->h_work = nw;
+        ctx->h_ws_cap = h_ws;
+    }
+
+    int h_info = 0;
+    cudaMemsetAsync(ctx->d_info, 0, sizeof(int), ctx->stream);
+    st = cusolverMpGetrf(
+        ctx->mp_handle, (int64_t)M_k, (int64_t)slab_cols,
+        ctx->d_slab + col_offset, 1, 1, descP, ctx->d_ipiv, EM_CUDA_DTYPE,
+        ctx->d_work, d_ws, ctx->h_work, h_ws, ctx->d_info);
+    cudaStreamSynchronize(ctx->stream);
+    cudaMemcpy(&h_info, ctx->d_info, sizeof(int), cudaMemcpyDeviceToHost);
+    cusolverMpDestroyMatrixDesc(descP);
+
+    int local_ok = (st == CUSOLVER_STATUS_SUCCESS && h_info == 0) ? 1 : 0;
+    int all_ok = 0;
+    MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, ctx->comm);
+    if (!all_ok) {
+        fprintf(stderr,
+                "[em-mod-ooc rank %d] Error: cusolverMpGetrf(M=%zu, B=%zu) failed (st=%d, info=%d)\n",
+                ctx->rank, M_k, slab_cols, (int)st, h_info);
+        return EM_ERR_SOLVER;
+    }
+
+    /* Gather 1D column-block-cyclic d_ipiv across process row 0 */
+    size_t my_loc_cols = calc_numroc(slab_cols, ctx->nb, ctx->rank, ctx->nranks);
+    int64_t *h_loc = NULL;
+    int64_t *h_tmp = (int64_t *)calloc(slab_cols, sizeof(int64_t));
+    if (!h_tmp) return EM_ERR_ALLOC;
+
+    int copy_ok = 1;
+    if (my_loc_cols > 0) {
+        h_loc = (int64_t *)malloc(my_loc_cols * sizeof(int64_t));
+        if (!h_loc) {
+            copy_ok = 0;
+        } else if (cudaMemcpy(h_loc, ctx->d_ipiv, my_loc_cols * sizeof(int64_t),
+                              cudaMemcpyDeviceToHost) != cudaSuccess) {
+            copy_ok = 0;
+        } else {
+            for (size_t lc = 0; lc < my_loc_cols; ++lc) {
+                size_t lb = lc / ctx->nb;
+                size_t off = lc % ctx->nb;
+                size_t gc = (lb * (size_t)ctx->nranks + (size_t)ctx->rank) * ctx->nb + off;
+                if (gc < slab_cols) {
+                    h_tmp[gc] = h_loc[lc];
+                }
+            }
+        }
+        free(h_loc);
+    }
+
+    int all_copy_ok = 0;
+    MPI_Allreduce(&copy_ok, &all_copy_ok, 1, MPI_INT, MPI_MIN, ctx->comm);
+    if (!all_copy_ok) {
+        free(h_tmp);
+        return EM_ERR_SOLVER;
+    }
+
+    int mrc = MPI_Allreduce(h_tmp, h_ipiv_out, (int)slab_cols, MPI_INT64_T,
+                            MPI_SUM, ctx->comm);
+    free(h_tmp);
+    return (mrc == MPI_SUCCESS) ? EM_OK : EM_ERR_SOLVER;
+}
+
+int em_dist_ooc_download_slab(em_dist_ooc_ctx_t *ctx,
+                              em_real_t *h_slab_loc,
+                              size_t loc_cols) {
+    if (!ctx || !h_slab_loc) return EM_ERR_INVALID_ARG;
+    if (loc_cols == 0) return EM_OK;
+    if (cudaMemcpyAsync(h_slab_loc, ctx->d_slab,
+                        ctx->N * loc_cols * sizeof(em_real_t),
+                        cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+        cudaStreamSynchronize(ctx->stream) != cudaSuccess) {
+        return EM_ERR_SOLVER;
+    }
+    return EM_OK;
+}
+
+int em_dist_ooc_bcast_vec(em_dist_ooc_ctx_t *ctx,
+                          em_real_t *vec,
+                          size_t count,
+                          int root_rank) {
+    if (!ctx || !vec) return EM_ERR_INVALID_ARG;
+    if (count == 0) return EM_OK;
+    return (MPI_Bcast(vec, (int)count, EM_MPI_REAL, root_rank, ctx->comm) ==
+            MPI_SUCCESS)
+               ? EM_OK
+               : EM_ERR_SOLVER;
+}
+
+int em_dist_ooc_sync_rc(em_dist_ooc_ctx_t *ctx, int local_rc) {
+    if (!ctx) return local_rc;
+    int global_rc = local_rc;
+    if (MPI_Allreduce(&local_rc, &global_rc, 1, MPI_INT, MPI_MIN, ctx->comm) !=
+        MPI_SUCCESS) {
+        return EM_ERR_SOLVER;
+    }
+    return global_rc;
 }
 
 } /* extern "C" */
