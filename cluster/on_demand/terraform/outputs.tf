@@ -36,5 +36,5 @@ output "hostfile_entries" {
 
 output "next_steps" {
   description = "Command to configure SSH, verify cuSOLVERMp/NCCL, and build em-mod on the cluster."
-  value       = "bash cluster/scripts/setup_mpi_cluster.sh --project ${var.project_id} --zone ${var.zone} --prefix ${var.cluster_name} --count ${var.node_count}"
+  value       = "bash cluster/on_demand/scripts/setup_mpi_cluster.sh --project ${var.project_id} --zone ${var.zone} --prefix ${var.cluster_name} --count ${var.node_count}"
 }

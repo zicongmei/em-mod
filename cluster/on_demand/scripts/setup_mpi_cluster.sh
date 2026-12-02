@@ -3,7 +3,7 @@
 # across a provisioned multi-VM GCP GPU cluster.
 #
 # Usage:
-#   bash cluster/scripts/setup_mpi_cluster.sh \
+#   bash cluster/on_demand/scripts/setup_mpi_cluster.sh \
 #     --project YOUR_GCP_PROJECT_ID \
 #     --zone us-central1-a \
 #     --prefix em-mod-mpi \
@@ -66,7 +66,7 @@ if [[ -z "${PROJECT}" ]]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
 if [[ -z "${REPO_URL}" ]]; then
   if git -C "${REPO_ROOT}" remote get-url origin >/dev/null 2>&1; then
@@ -183,6 +183,6 @@ for vm in "${VM_NAMES[@]}"; do
 done
 
 echo "[cluster-setup] Done! Verify multi-VM MPI + NCCL + cuSOLVERMp from ${HEAD_VM}:"
-echo "  gcloud compute ssh ${HEAD_VM} --zone=${ZONE} --project=${PROJECT} --command='cd ~/em-mod/time_domain && bash ../cluster/scripts/run_mpi.sh -np $((COUNT * GPUS_PER_NODE)) ./c_code/build/test_mpi'"
-echo "  gcloud compute ssh ${HEAD_VM} --zone=${ZONE} --project=${PROJECT} --command='cd ~/em-mod/freq_domain/rwg && bash ../../cluster/scripts/run_mpi.sh -np $((COUNT * GPUS_PER_NODE)) ./c_code/build/test_fd_mpi'"
-echo "  gcloud compute ssh ${HEAD_VM} --zone=${ZONE} --project=${PROJECT} --command='cd ~/em-mod/freq_domain/hob && bash ../../cluster/scripts/run_mpi.sh -np $((COUNT * GPUS_PER_NODE)) ./c_code/build/test_hob_mpi'"
+echo "  gcloud compute ssh ${HEAD_VM} --zone=${ZONE} --project=${PROJECT} --command='cd ~/em-mod/time_domain && bash ../cluster/on_demand/scripts/run_mpi.sh -np $((COUNT * GPUS_PER_NODE)) ./c_code/build/test_mpi'"
+echo "  gcloud compute ssh ${HEAD_VM} --zone=${ZONE} --project=${PROJECT} --command='cd ~/em-mod/freq_domain/rwg && bash ../../cluster/on_demand/scripts/run_mpi.sh -np $((COUNT * GPUS_PER_NODE)) ./c_code/build/test_fd_mpi'"
+echo "  gcloud compute ssh ${HEAD_VM} --zone=${ZONE} --project=${PROJECT} --command='cd ~/em-mod/freq_domain/hob && bash ../../cluster/on_demand/scripts/run_mpi.sh -np $((COUNT * GPUS_PER_NODE)) ./c_code/build/test_hob_mpi'"

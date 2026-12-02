@@ -2,10 +2,10 @@
 # Launch an OpenMPI + NCCL + cuSOLVERMp job on the head node (rank 0).
 #
 # Usage (on the head VM):
-#   bash cluster/scripts/run_mpi.sh [-np N] [--ppr K] [--hostfile PATH] [--iface NIC] -- <binary> [args...]
+#   bash cluster/on_demand/scripts/run_mpi.sh [-np N] [--ppr K] [--hostfile PATH] [--iface NIC] -- <binary> [args...]
 # Example:
 #   cd ~/em-mod/time_domain
-#   bash ../cluster/scripts/run_mpi.sh -np 2 ./c_code/build/em_mod examples/airbus_a380/planewave.cfg
+#   bash ../cluster/on_demand/scripts/run_mpi.sh -np 2 ./c_code/build/em_mod examples/airbus_a380/planewave.cfg
 set -euo pipefail
 
 if [[ -f /etc/profile.d/em-mod-mpi.sh ]]; then

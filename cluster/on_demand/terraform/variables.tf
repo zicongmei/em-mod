@@ -116,7 +116,7 @@ variable "create_firewall_rule" {
 }
 
 variable "install_deps_on_boot" {
-  description = "Run cluster/scripts/startup.sh on VM boot to install OpenMPI, NCCL, and cuSOLVERMp."
+  description = "Run cluster/on_demand/scripts/startup.sh on VM boot to install OpenMPI, NCCL, and cuSOLVERMp."
   type        = bool
   default     = true
 }
