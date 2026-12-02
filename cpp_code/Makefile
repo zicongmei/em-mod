@@ -44,9 +44,11 @@ ifeq ($(USE_LAPACK),1)
   LDLIBS += -l:liblapack.so.3 -l:libblas.so.3
 endif
 
+CUDA_HOME ?= /usr/local/cuda
 CORE_CU_OBJS :=
 ifeq ($(USE_CUDA),1)
   BASE_CXXFLAGS += -DLINALG_HAVE_CUDA
+  LDFLAGS += -L$(CUDA_HOME)/lib64
   LINALG_CU_OBJS += $(OBJ_DIR)/linalg/src/cuda_solver.cu.o
   CORE_CU_OBJS += $(OBJ_DIR)/src/march_cuda.cu.o
   LDLIBS += -lcusolver -lcublas -lcudart

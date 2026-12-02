@@ -59,7 +59,10 @@ def array_accelerator_available(backend_name: str) -> bool:
 
 def _scatter_add(xp: Any, target: Any, indices: Any, values: Any) -> None:
     if _cp is not None and xp is _cp:
-        _cupyx.scatter_add(target, indices, values)
+        if hasattr(_cp.add, "at"):
+            _cp.add.at(target, indices, values)
+        else:
+            _cupyx.scatter_add(target, indices, values)
     else:
         _np.add.at(target, indices, values)
 

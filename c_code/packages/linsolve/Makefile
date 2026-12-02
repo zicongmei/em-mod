@@ -68,7 +68,9 @@ ifeq ($(USE_LAPACK),1)
 endif
 
 ifeq ($(USE_CUDA),1)
-  override CFLAGS += -DEM_LS_ENABLE_CUDA
+  CUDA_HOME ?= /usr/local/cuda
+  override CFLAGS  += -DEM_LS_ENABLE_CUDA
+  override LDFLAGS += -L$(CUDA_HOME)/lib64
   NVCCFLAGS := -O3 -Iinclude $(PREC_FLAGS) -DEM_LS_ENABLE_CUDA
   OBJS      += $(BUILD_DIR)/backend_cuda.o
   LDLIBS    += -lcusolver -lcublas -lcudart -lstdc++

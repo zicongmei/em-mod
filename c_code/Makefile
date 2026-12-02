@@ -39,8 +39,10 @@ ifdef PRECISION
 endif
 override CFLAGS += $(PREC_FLAGS)
 
+CUDA_HOME  ?= /usr/local/cuda
 ifeq ($(USE_CUDA),1)
   override CFLAGS += -DEM_ENABLE_CUDA
+  override LDFLAGS += -L$(CUDA_HOME)/lib64
   NVCCFLAGS := -O3 -Iinclude -I$(LINSOLVE_DIR)/include $(PREC_FLAGS) -DEM_ENABLE_CUDA
 endif
 
