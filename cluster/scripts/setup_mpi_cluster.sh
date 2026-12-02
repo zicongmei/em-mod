@@ -10,8 +10,7 @@
 #     --count 2 \
 #     [--gpus-per-node 1] \
 #     [--arch sm_75] \
-#     [--repo-url https://github.com/<owner>/em-mod.git] \
-#     [--sync-local]
+#     [--repo-url https://github.com/<owner>/em-mod.git]
 set -euo pipefail
 
 PROJECT=""
@@ -21,7 +20,6 @@ COUNT=2
 GPUS_PER_NODE=1
 GPU_ARCH="sm_75"
 REPO_URL=""
-SYNC_LOCAL=0
 BUILD_TD=1
 BUILD_FD=1
 
@@ -38,10 +36,9 @@ Options:
   --count <N>            Number of VMs in the cluster (default: 2)
   --gpus-per-node <K>    MPI slots (GPUs) per VM (default: 1)
   --arch <sm_XX>         CUDA SM arch for nvcc (T4=sm_75, A100=sm_80, L4=sm_89, H100=sm_90; default: sm_75)
-  --repo-url <url>       Git URL to clone on every VM (default: current git origin or --sync-local)
-  --sync-local           Tar and upload local working tree instead of git clone
+  --repo-url <url>       Git URL to clone on every VM (default: current git origin)
   --no-td                Skip building time_domain/c_code
-  --no-fd                Skip building freq_domain/c_code
+  --no-fd                Skip building freq_domain/rwg/c_code and freq_domain/hob/c_code
   -h, --help             Show this help message
 EOF
 }
@@ -55,7 +52,6 @@ while [[ $# -gt 0 ]]; do
     --gpus-per-node) GPUS_PER_NODE="$2"; shift 2 ;;
     --arch)          GPU_ARCH="$2"; shift 2 ;;
     --repo-url)      REPO_URL="$2"; shift 2 ;;
-    --sync-local)    SYNC_LOCAL=1; shift ;;
     --no-td)         BUILD_TD=0; shift ;;
     --no-fd)         BUILD_FD=0; shift ;;
     -h|--help)       usage; exit 0 ;;
@@ -72,11 +68,12 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-if [[ "${SYNC_LOCAL}" -eq 0 && -z "${REPO_URL}" ]]; then
+if [[ -z "${REPO_URL}" ]]; then
   if git -C "${REPO_ROOT}" remote get-url origin >/dev/null 2>&1; then
     REPO_URL="$(git -C "${REPO_ROOT}" remote get-url origin)"
   else
-    SYNC_LOCAL=1
+    echo "Error: --repo-url is required when no git origin remote is configured." >&2
+    exit 1
   fi
 fi
 
@@ -151,40 +148,17 @@ gcloud compute ssh "${HEAD_VM}" --zone="${ZONE}" --project="${PROJECT}" --comman
 ${HOSTFILE_CONTENT}EOF
 cat ~/hosts.txt"
 
-if [[ "${SYNC_LOCAL}" -eq 1 ]]; then
-  TARBALL="/tmp/em-mod-cluster-sync-$$.tar.gz"
-  trap 'rm -f "${TARBALL}"' EXIT
-  echo "[cluster-setup] Packing local repository into ${TARBALL}..."
-  tar -C "${REPO_ROOT}" \
-    --exclude='.git' \
-    --exclude='*/build' \
-    --exclude='*/*/build' \
-    --exclude='*.o' \
-    --exclude='*.a' \
-    -czf "${TARBALL}" .
-  for vm in "${VM_NAMES[@]}"; do
-    echo "[cluster-setup] Uploading repository to ${vm}..."
-    gcloud compute scp --compress --zone="${ZONE}" --project="${PROJECT}" \
-      "${TARBALL}" "${vm}:/tmp/em-mod-sync.tar.gz"
-    gcloud compute ssh "${vm}" --zone="${ZONE}" --project="${PROJECT}" --command='set -euo pipefail
-      mkdir -p ~/em-mod
-      tar -xzf /tmp/em-mod-sync.tar.gz -C ~/em-mod
-      rm -f /tmp/em-mod-sync.tar.gz
-    '
-  done
-else
-  for vm in "${VM_NAMES[@]}"; do
-    echo "[cluster-setup] Cloning/updating ${REPO_URL} on ${vm}..."
-    gcloud compute ssh "${vm}" --zone="${ZONE}" --project="${PROJECT}" --command="set -euo pipefail
-      if [[ -d ~/em-mod/.git ]]; then
-        git -C ~/em-mod fetch --all
-        git -C ~/em-mod pull --ff-only
-      else
-        git clone '${REPO_URL}' ~/em-mod
-      fi
-    "
-  done
-fi
+for vm in "${VM_NAMES[@]}"; do
+  echo "[cluster-setup] Cloning/updating ${REPO_URL} on ${vm}..."
+  gcloud compute ssh "${vm}" --zone="${ZONE}" --project="${PROJECT}" --command="set -euo pipefail
+    if [[ -d ~/em-mod/.git ]]; then
+      git -C ~/em-mod fetch --all
+      git -C ~/em-mod pull --ff-only
+    else
+      git clone '${REPO_URL}' ~/em-mod
+    fi
+  "
+done
 
 for vm in "${VM_NAMES[@]}"; do
   echo "[cluster-setup] Building CUDA + MPI + NCCL + cuSOLVERMp binaries on ${vm} (arch=${GPU_ARCH})..."
@@ -195,14 +169,20 @@ for vm in "${VM_NAMES[@]}"; do
         CUSOLVERMP_HOME=\"\${CUSOLVERMP_HOME}\" NCCL_HOME=\"\${NCCL_HOME}\" \
         NVCC=\"nvcc -arch=${GPU_ARCH}\" -j\"\$(nproc)\" all build/test_mpi
     fi
-    if [[ '${BUILD_FD}' -eq 1 && -d ~/em-mod/freq_domain/c_code ]]; then
-      make -C ~/em-mod/freq_domain/c_code USE_CUDA=1 USE_MPI=1 \
+    if [[ '${BUILD_FD}' -eq 1 && -d ~/em-mod/freq_domain/rwg/c_code ]]; then
+      make -C ~/em-mod/freq_domain/rwg/c_code USE_CUDA=1 USE_MPI=1 \
         CUSOLVERMP_HOME=\"\${CUSOLVERMP_HOME}\" NCCL_HOME=\"\${NCCL_HOME}\" \
         NVCC=\"nvcc -arch=${GPU_ARCH}\" -j\"\$(nproc)\" all build/test_fd_mpi
+    fi
+    if [[ '${BUILD_FD}' -eq 1 && -d ~/em-mod/freq_domain/hob/c_code ]]; then
+      make -C ~/em-mod/freq_domain/hob/c_code USE_CUDA=1 USE_MPI=1 \
+        CUSOLVERMP_HOME=\"\${CUSOLVERMP_HOME}\" NCCL_HOME=\"\${NCCL_HOME}\" \
+        NVCC=\"nvcc -arch=${GPU_ARCH}\" -j\"\$(nproc)\" all build/test_hob_mpi
     fi
   "
 done
 
 echo "[cluster-setup] Done! Verify multi-VM MPI + NCCL + cuSOLVERMp from ${HEAD_VM}:"
 echo "  gcloud compute ssh ${HEAD_VM} --zone=${ZONE} --project=${PROJECT} --command='cd ~/em-mod/time_domain && bash ../cluster/scripts/run_mpi.sh -np $((COUNT * GPUS_PER_NODE)) ./c_code/build/test_mpi'"
-echo "  gcloud compute ssh ${HEAD_VM} --zone=${ZONE} --project=${PROJECT} --command='cd ~/em-mod/freq_domain && bash ../cluster/scripts/run_mpi.sh -np $((COUNT * GPUS_PER_NODE)) ./c_code/build/test_fd_mpi'"
+echo "  gcloud compute ssh ${HEAD_VM} --zone=${ZONE} --project=${PROJECT} --command='cd ~/em-mod/freq_domain/rwg && bash ../../cluster/scripts/run_mpi.sh -np $((COUNT * GPUS_PER_NODE)) ./c_code/build/test_fd_mpi'"
+echo "  gcloud compute ssh ${HEAD_VM} --zone=${ZONE} --project=${PROJECT} --command='cd ~/em-mod/freq_domain/hob && bash ../../cluster/scripts/run_mpi.sh -np $((COUNT * GPUS_PER_NODE)) ./c_code/build/test_hob_mpi'"

@@ -122,9 +122,9 @@ static int test_half_wave_dipole(void) {
 }
 
 static int test_plate_and_monopole_meshes(void) {
-    const char *plate_msh = "../../time_domain/examples/plate/plate.msh";
+    const char *plate_msh = "../../../time_domain/examples/plate/plate.msh";
     const char *mono_msh =
-        "../../time_domain/examples/monopole_plate/monopole_plate.msh";
+        "../../../time_domain/examples/monopole_plate/monopole_plate.msh";
     FILE *fp = fopen(plate_msh, "r");
     if (!fp) {
         /* Try running from repo root */

@@ -54,7 +54,7 @@ bash cluster/scripts/setup_mpi_cluster.sh \
   --arch sm_75
 ```
 
-Pass `--sync-local` to upload your local working tree instead of cloning from Git, and adjust `--arch` for your GPU architecture (`sm_75` for T4, `sm_80` for A100, `sm_89` for L4, `sm_90` for H100).
+Adjust `--arch` for your GPU architecture (`sm_75` for T4, `sm_80` for A100, `sm_89` for L4, `sm_90` for H100). Code is always fetched via `git clone` / `git pull` from the remote repository.
 
 ### 3. Verify and Run Distributed Jobs
 
@@ -68,12 +68,19 @@ bash ../cluster/scripts/run_mpi.sh -np 2 ./c_code/build/test_mpi
 # Run 30 MHz Airbus A380 time-domain solve across 2 VMs
 bash ../cluster/scripts/run_mpi.sh -np 2 ./c_code/build/em_mod examples/airbus_a380/planewave.cfg
 
-# Verify multi-VM frequency-domain MPI + NCCL + cuSOLVERMp
-cd ~/em-mod/freq_domain
-bash ../cluster/scripts/run_mpi.sh -np 2 ./c_code/build/test_fd_mpi
+# Verify multi-VM frequency-domain RWG MPI + NCCL + cuSOLVERMp
+cd ~/em-mod/freq_domain/rwg
+bash ../../cluster/scripts/run_mpi.sh -np 2 ./c_code/build/test_fd_mpi
 
-# Run 30 MHz Airbus A380 frequency sweep across 2 VMs
-bash ../cluster/scripts/run_mpi.sh -np 2 ./c_code/build/em_fd examples/airbus_a380/planewave_sweep.cfg
+# Run 30 MHz Airbus A380 RWG frequency sweep across 2 VMs
+bash ../../cluster/scripts/run_mpi.sh -np 2 ./c_code/build/em_fd examples/airbus_a380/planewave_sweep.cfg
+
+# Verify multi-VM frequency-domain Sarkar HOB MPI + NCCL + cuSOLVERMp
+cd ~/em-mod/freq_domain/hob
+bash ../../cluster/scripts/run_mpi.sh -np 2 ./c_code/build/test_hob_mpi
+
+# Run Airbus A380 HOB frequency sweep across 2 VMs
+bash ../../cluster/scripts/run_mpi.sh -np 2 ./c_code/build/em_hob examples/airbus_a380/planewave_sweep.cfg
 ```
 
 ### 4. Tear Down the Cluster

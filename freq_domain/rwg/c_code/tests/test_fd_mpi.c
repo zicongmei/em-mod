@@ -116,15 +116,15 @@ int main(int argc, char **argv) {
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &nranks);
 
-    const char *plate_msh = "../time_domain/examples/plate/plate.msh";
+    const char *plate_msh = "../../time_domain/examples/plate/plate.msh";
     const char *mono_msh =
-        "../time_domain/examples/monopole_plate/monopole_plate.msh";
+        "../../time_domain/examples/monopole_plate/monopole_plate.msh";
     FILE *fp = fopen(plate_msh, "r");
     if (fp) {
         fclose(fp);
     } else {
-        plate_msh = "../../time_domain/examples/plate/plate.msh";
-        mono_msh = "../../time_domain/examples/monopole_plate/monopole_plate.msh";
+        plate_msh = "../../../time_domain/examples/plate/plate.msh";
+        mono_msh = "../../../time_domain/examples/monopole_plate/monopole_plate.msh";
     }
 
     double f_plate[] = {50e6, 100e6, 150e6};
