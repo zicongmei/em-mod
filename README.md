@@ -31,21 +31,27 @@ Three independent implementations (**C11**, **Object-Oriented C++17**, and **Obj
 
 ## Repository Layout
 
+All time-domain solvers, shared Gmsh examples, and post-processing utilities live under [`time_domain/`](time_domain/README.md):
+
 | Directory | Language & Paradigm | Separate Linear Algebra Package | Single-File Precision Switch (`double` default) |
 | --- | --- | --- | --- |
-| [`c_code/`](c_code/README.md) | Procedural C11 + OpenMP | `c_code/packages/linsolve/` (CPU, LAPACK/BLAS, CUDA, custom vtable) | `c_code/packages/linsolve/include/em_ls_precision.h` (`EM_USE_FLOAT 0`) |
-| [`cpp_code/`](cpp_code/README.md) | From-scratch Object-Oriented C++17 + OpenMP | `cpp_code/linalg/` (`LinearSolver` & `MatrixOperator` ABCs, `BackendRegistry`, CPU, LAPACK, CUDA) | `cpp_code/linalg/include/linalg/precision.hpp` (`LINALG_USE_FLOAT 0`) |
-| [`python_code/`](python_code/README.md) | From-scratch Object-Oriented Python 3 (zero required third-party deps) | `python_code/linalg/` (`LinearSolver` & `MatrixOperator` ABCs, `BackendRegistry`, pure Python, optional NumPy/SciPy & CuPy CUDA) | `python_code/linalg/config.py` (`USE_SINGLE_PRECISION = False`) |
-| [`examples/`](examples/README.md) | Shared Gmsh meshes, CAD scripts, configs, and reference weight CSVs (one subdir per example) | `examples/plate/`, `examples/monopole_plate/`, `examples/boeing_737/`, `examples/airbus_a380/` | — |
-| [`utils/`](utils/README.md) | Python 3 post-processing & planning utilities (zero third-party deps) | `current_distribution.py` (Gmsh `$ElementData`), `scattering_pattern.py` (Gmsh 3D balloon `$NodeData` RCS & Directivity), `estimate_resources.py` (matrix size & RAM/VRAM estimator) | — |
+| [`time_domain/c_code/`](time_domain/c_code/README.md) | Procedural C11 + OpenMP | `time_domain/c_code/packages/linsolve/` (CPU, LAPACK/BLAS, CUDA, custom vtable) | `time_domain/c_code/packages/linsolve/include/em_ls_precision.h` (`EM_USE_FLOAT 0`) |
+| [`time_domain/cpp_code/`](time_domain/cpp_code/README.md) | From-scratch Object-Oriented C++17 + OpenMP | `time_domain/cpp_code/linalg/` (`LinearSolver` & `MatrixOperator` ABCs, `BackendRegistry`, CPU, LAPACK, CUDA) | `time_domain/cpp_code/linalg/include/linalg/precision.hpp` (`LINALG_USE_FLOAT 0`) |
+| [`time_domain/python_code/`](time_domain/python_code/README.md) | From-scratch Object-Oriented Python 3 (zero required third-party deps) | `time_domain/python_code/linalg/` (`LinearSolver` & `MatrixOperator` ABCs, `BackendRegistry`, pure Python, optional NumPy/SciPy & CuPy CUDA) | `time_domain/python_code/linalg/config.py` (`USE_SINGLE_PRECISION = False`) |
+| [`time_domain/examples/`](time_domain/examples/README.md) | Shared Gmsh meshes, CAD scripts, configs, and reference weight CSVs (one subdir per example) | `examples/plate/`, `examples/monopole_plate/`, `examples/boeing_737/`, `examples/airbus_a380/` | — |
+| [`time_domain/utils/`](time_domain/utils/README.md) | Python 3 post-processing & planning utilities (zero third-party deps) | `current_distribution.py` (Gmsh `$ElementData`), `scattering_pattern.py` (Gmsh 3D balloon `$NodeData` RCS & Directivity), `estimate_resources.py` (matrix size & RAM/VRAM estimator) | — |
 
 ---
 
 ## Quick Start
 
-All mesh (`Gmsh .msh`), excitation, solver (`max_degree`, `scale_s`, `solver`, `threads`, `verbose`), and output parameters are specified strictly in a `.cfg` file (no parameter override flags on the CLI).
+All mesh (`Gmsh .msh`), excitation, solver (`max_degree`, `scale_s`, `solver`, `threads`, `verbose`), and output parameters are specified strictly in a `.cfg` file (no parameter override flags on the CLI). Run commands from `time_domain/`:
 
-### 1. C11 (`c_code/`)
+```bash
+cd time_domain
+```
+
+### 1. C11 (`time_domain/c_code/`)
 
 ```bash
 make -C c_code -j8 test
@@ -53,7 +59,7 @@ make -C c_code PRECISION=float test
 ./c_code/build/em_mod examples/plate/planewave.cfg
 ```
 
-### 2. Object-Oriented C++17 (`cpp_code/`)
+### 2. Object-Oriented C++17 (`time_domain/cpp_code/`)
 
 ```bash
 make -C cpp_code -j8 test
@@ -61,7 +67,7 @@ make -C cpp_code PRECISION=float test
 ./cpp_code/build/em_mod_cpp examples/monopole_plate/wire_port.cfg
 ```
 
-### 3. Object-Oriented Python 3 (`python_code/`)
+### 3. Object-Oriented Python 3 (`time_domain/python_code/`)
 
 ```bash
 PYTHONPATH=python_code python3 -m unittest discover -s python_code/linalg/tests -v
@@ -74,7 +80,7 @@ PYTHONPATH=python_code python3 -m td_efie_mod examples/plate/planewave.cfg
 
 ## Performance Benchmark — Boeing 737 (30 MHz)
 
-Measured on [`examples/boeing_737/planewave.cfg`](examples/boeing_737/planewave.cfg) (`4,558` triangles, **`N = 6,760` RWG unknowns**, `I = 80` Laguerre degrees, IEEE-754 `double` / FP64, 3-tier `16/7/3` quadrature, `solver = cuda`, including CSV output of Laguerre weights and 201 time samples):
+Measured on [`time_domain/examples/boeing_737/planewave.cfg`](time_domain/examples/boeing_737/planewave.cfg) (`4,558` triangles, **`N = 6,760` RWG unknowns**, `I = 80` Laguerre degrees, IEEE-754 `double` / FP64, 3-tier `16/7/3` quadrature, `solver = cuda`, including CSV output of Laguerre weights and 201 time samples):
 
 | Solver | Hardware | `assemble_Z` | `factorize` | `omega` | `march` | **Total Wall** | Peak / Avg GPU Util | Peak VRAM | Peak Host RAM |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

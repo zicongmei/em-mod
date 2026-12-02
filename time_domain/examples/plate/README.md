@@ -8,7 +8,7 @@
 - `planewave.cfg`: Solver configuration (`k_dir = (0, 0, -1)`, `E0 = (1, 0, 0)` V/m, Gaussian `t0 = 20 ns`, `sigma = 2 ns`, `max_degree = 60`).
 - `plate_weights_laguerre.csv` / `plate_weights_time.csv`: Reference Laguerre and time-domain basis weights.
 
-## Usage (from repository root)
+## Usage (from `time_domain/`)
 
 ```bash
 # Estimate matrix size & memory

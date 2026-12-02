@@ -1,9 +1,18 @@
 CC         ?= gcc
+MPICC      ?= mpicc
 NVCC       ?= nvcc
 AR         ?= ar
 USE_OPENMP ?= 1
 USE_CUDA   ?= 0
+USE_MPI    ?= 0
 USE_NATIVE ?= 1
+
+ifeq ($(USE_MPI),1)
+  ifneq ($(USE_CUDA),1)
+    $(error USE_MPI=1 requires USE_CUDA=1 (MPI + NCCL + cuSOLVERMp))
+  endif
+  override CC := $(MPICC)
+endif
 
 # Optional CLI override: PRECISION=float or PRECISION=double.
 # When omitted, precision is controlled solely by EM_USE_FLOAT in
@@ -39,11 +48,22 @@ ifdef PRECISION
 endif
 override CFLAGS += $(PREC_FLAGS)
 
-CUDA_HOME  ?= /usr/local/cuda
+CUDA_HOME       ?= /usr/local/cuda
+CUSOLVERMP_HOME ?= /usr
+NCCL_HOME       ?= /usr
+MPI_LIBS        :=
 ifeq ($(USE_CUDA),1)
   override CFLAGS += -DEM_ENABLE_CUDA
   override LDFLAGS += -L$(CUDA_HOME)/lib64
   NVCCFLAGS := -O3 -Iinclude -I$(LINSOLVE_DIR)/include $(PREC_FLAGS) -DEM_ENABLE_CUDA
+endif
+
+ifeq ($(USE_MPI),1)
+  MPI_INC := $(shell $(MPICC) --showme:incdirs 2>/dev/null | sed 's/[^ ]*/-I&/g')
+  override CFLAGS += -DEM_ENABLE_MPI
+  override LDFLAGS += -L$(CUSOLVERMP_HOME)/lib -L$(CUSOLVERMP_HOME)/lib64 -L$(NCCL_HOME)/lib -L$(NCCL_HOME)/lib64
+  NVCCFLAGS += -DEM_ENABLE_MPI $(MPI_INC) -I$(CUSOLVERMP_HOME)/include -I$(NCCL_HOME)/include
+  MPI_LIBS := -lcusolverMp -lnccl
 endif
 
 ifeq ($(USE_OPENMP),1)
@@ -73,6 +93,9 @@ CORE_OBJS := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(CORE_SRCS))
 ifeq ($(USE_CUDA),1)
   CORE_OBJS += $(BUILD_DIR)/march_cuda.o
 endif
+ifeq ($(USE_MPI),1)
+  CORE_OBJS += $(BUILD_DIR)/dist_solver_cusolvermp.o
+endif
 
 TEST_BINS := \
 	$(BUILD_DIR)/test_math \
@@ -98,16 +121,19 @@ $(BUILD_DIR)/%.o: src/%.c $(HEADERS) | $(BUILD_DIR)
 $(BUILD_DIR)/march_cuda.o: src/march_cuda.cu $(HEADERS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/dist_solver_cusolvermp.o: src/dist_solver_cusolvermp.cu $(HEADERS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
 $(LIB_EM): $(CORE_OBJS)
 	$(AR) rcs $@ $^
 
 $(BIN_EM): $(BUILD_DIR)/main.o $(LIB_EM) $(LINSOLVE_LIB)
 	$(CC) $(CFLAGS) $< $(LIB_EM) $(LINSOLVE_LIB) $(LDFLAGS) \
-		$(shell $(MAKE) -s -C $(LINSOLVE_DIR) $(LS_MAKE_FLAGS) print-libs) -o $@
+		$(shell $(MAKE) -s -C $(LINSOLVE_DIR) $(LS_MAKE_FLAGS) print-libs) $(MPI_LIBS) -o $@
 
 $(BUILD_DIR)/test_%: tests/test_%.c $(LIB_EM) $(LINSOLVE_LIB) $(HEADERS)
 	$(CC) $(CFLAGS) $< $(LIB_EM) $(LINSOLVE_LIB) $(LDFLAGS) \
-		$(shell $(MAKE) -s -C $(LINSOLVE_DIR) $(LS_MAKE_FLAGS) print-libs) -o $@
+		$(shell $(MAKE) -s -C $(LINSOLVE_DIR) $(LS_MAKE_FLAGS) print-libs) $(MPI_LIBS) -o $@
 
 test: linsolve $(TEST_BINS)
 	$(MAKE) -C $(LINSOLVE_DIR) $(LS_MAKE_FLAGS) test

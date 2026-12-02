@@ -38,6 +38,8 @@ struct em_march_cuda {
     size_t deg_count;
     int n_pts[3];
     size_t q_total[3];
+    size_t obs_offset;
+    size_t obs_stride;
     em_real_t s;
     em_real_t mid_ratio;
 
@@ -234,7 +236,8 @@ __device__ static __forceinline__ void dev_accum_lag_pair(
 #define FAR_TILE_TRIS 64
 
 __global__ void kernel_march_far(
-    size_t num_tris, int nq, int deg_i, size_t deg_count,
+    size_t num_tris, size_t obs_offset, size_t obs_stride, size_t n_owned_tris,
+    int nq, int deg_i, size_t deg_count,
     em_real_t s, em_real_t mid_ratio,
     const em_real_t *__restrict__ pos_x,
     const em_real_t *__restrict__ pos_y,
@@ -256,10 +259,13 @@ __global__ void kernel_march_far(
     em_real_t *__restrict__ out_Wy,
     em_real_t *__restrict__ out_Wz,
     em_real_t *__restrict__ out_S) {
-    const size_t total_obs = num_tris * (size_t)nq;
-    const size_t obs_idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    const size_t p = obs_idx / (size_t)nq;
-    const bool valid = (obs_idx < total_obs) && (has_rwg[p] != 0);
+    const size_t total_owned = n_owned_tris * (size_t)nq;
+    const size_t loc_obs = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t loc_p = loc_obs / (size_t)nq;
+    const size_t a = loc_obs - loc_p * (size_t)nq;
+    const size_t p = obs_offset + loc_p * obs_stride;
+    const size_t obs_idx = p * (size_t)nq + a;
+    const bool valid = (loc_obs < total_owned) && (p < num_tris) && (has_rwg[p] != 0);
 
     em_real_t rax = EM_R(0.0), ray = EM_R(0.0), raz = EM_R(0.0);
     em_real_t pcx = EM_R(0.0), pcy = EM_R(0.0), pcz = EM_R(0.0), ph = EM_R(0.0);
@@ -325,7 +331,7 @@ __global__ void kernel_march_far(
         __syncthreads();
     }
 
-    if (obs_idx < total_obs) {
+    if (loc_obs < total_owned && p < num_tris) {
         out_Wx[obs_idx] = Wa_x;
         out_Wy[obs_idx] = Wa_y;
         out_Wz[obs_idx] = Wa_z;
@@ -334,7 +340,8 @@ __global__ void kernel_march_far(
 }
 
 __global__ void kernel_march_sparse(
-    size_t num_tris, int nq, int deg_i, size_t deg_count, em_real_t s,
+    size_t num_tris, size_t obs_offset, size_t obs_stride, size_t n_owned_tris,
+    int nq, int deg_i, size_t deg_count, em_real_t s,
     const em_real_t *__restrict__ pos_x,
     const em_real_t *__restrict__ pos_y,
     const em_real_t *__restrict__ pos_z,
@@ -353,11 +360,15 @@ __global__ void kernel_march_sparse(
     em_real_t *__restrict__ out_Wy,
     em_real_t *__restrict__ out_Wz,
     em_real_t *__restrict__ out_S) {
-    const size_t total_obs = num_tris * (size_t)nq;
-    const size_t obs_idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (obs_idx >= total_obs) return;
+    const size_t total_owned = n_owned_tris * (size_t)nq;
+    const size_t loc_obs = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (loc_obs >= total_owned) return;
 
-    const size_t p = obs_idx / (size_t)nq;
+    const size_t loc_p = loc_obs / (size_t)nq;
+    const size_t a = loc_obs - loc_p * (size_t)nq;
+    const size_t p = obs_offset + loc_p * obs_stride;
+    if (p >= num_tris) return;
+    const size_t obs_idx = p * (size_t)nq + a;
     if (!has_rwg[p]) {
         out_Wx[obs_idx] = EM_R(0.0);
         out_Wy[obs_idx] = EM_R(0.0);
@@ -473,6 +484,8 @@ int em_march_cuda_create(
     ctx->num_tris = num_tris;
     ctx->max_degree = max_degree;
     ctx->deg_count = (size_t)(max_degree + 1);
+    ctx->obs_offset = 0;
+    ctx->obs_stride = 1;
     ctx->s = s;
     ctx->mid_ratio = mid_ratio;
 
@@ -617,6 +630,15 @@ int em_march_cuda_push_degree(
     return EM_OK;
 }
 
+void em_march_cuda_set_obs_partition(
+    em_march_cuda_t *ctx,
+    size_t obs_offset,
+    size_t obs_stride) {
+    if (!ctx) return;
+    ctx->obs_offset = obs_offset;
+    ctx->obs_stride = (obs_stride > 0) ? obs_stride : 1;
+}
+
 int em_march_cuda_eval_degree(
     em_march_cuda_t *ctx,
     int deg_i,
@@ -626,53 +648,65 @@ int em_march_cuda_eval_degree(
     em_real_t *out_S[3]) {
     if (!ctx || deg_i <= 0 || deg_i > ctx->max_degree) return EM_ERR_INVALID_ARG;
     const int threads = 128;
+    const size_t n_owned_tris =
+        (ctx->obs_offset < ctx->num_tris)
+            ? ((ctx->num_tris - 1 - ctx->obs_offset) / ctx->obs_stride + 1)
+            : 0;
 
-    /* Tier 2 (far) */
-    {
-        const int blocks = (int)((ctx->q_total[2] + (size_t)threads - 1) / (size_t)threads);
-        kernel_march_far<<<blocks, threads>>>(
-            ctx->num_tris, ctx->n_pts[2], deg_i, ctx->deg_count, ctx->s, ctx->mid_ratio,
-            ctx->d_pos_x[2], ctx->d_pos_y[2], ctx->d_pos_z[2], ctx->d_aw[2],
-            ctx->d_tri_cx, ctx->d_tri_cy, ctx->d_tri_cz, ctx->d_tri_h, ctx->d_has_rwg,
-            ctx->d_Ex[2], ctx->d_Ey[2], ctx->d_Ez[2], ctx->d_D,
-            ctx->d_inv_k, ctx->d_c1_k, ctx->d_c2_k,
-            ctx->d_Wx[2], ctx->d_Wy[2], ctx->d_Wz[2], ctx->d_S[2]);
-    }
+    if (n_owned_tris > 0) {
+        /* Tier 2 (far) */
+        {
+            const size_t owned_q = n_owned_tris * (size_t)ctx->n_pts[2];
+            const int blocks = (int)((owned_q + (size_t)threads - 1) / (size_t)threads);
+            kernel_march_far<<<blocks, threads>>>(
+                ctx->num_tris, ctx->obs_offset, ctx->obs_stride, n_owned_tris,
+                ctx->n_pts[2], deg_i, ctx->deg_count, ctx->s, ctx->mid_ratio,
+                ctx->d_pos_x[2], ctx->d_pos_y[2], ctx->d_pos_z[2], ctx->d_aw[2],
+                ctx->d_tri_cx, ctx->d_tri_cy, ctx->d_tri_cz, ctx->d_tri_h, ctx->d_has_rwg,
+                ctx->d_Ex[2], ctx->d_Ey[2], ctx->d_Ez[2], ctx->d_D,
+                ctx->d_inv_k, ctx->d_c1_k, ctx->d_c2_k,
+                ctx->d_Wx[2], ctx->d_Wy[2], ctx->d_Wz[2], ctx->d_S[2]);
+        }
 
-    /* Tier 1 (mid) */
-    if (ctx->d_mid_idx) {
-        const int blocks = (int)((ctx->q_total[1] + (size_t)threads - 1) / (size_t)threads);
-        kernel_march_sparse<<<blocks, threads>>>(
-            ctx->num_tris, ctx->n_pts[1], deg_i, ctx->deg_count, ctx->s,
-            ctx->d_pos_x[1], ctx->d_pos_y[1], ctx->d_pos_z[1], ctx->d_aw[1],
-            ctx->d_has_rwg, ctx->d_mid_ptr, ctx->d_mid_idx,
-            ctx->d_Ex[1], ctx->d_Ey[1], ctx->d_Ez[1], ctx->d_D,
-            ctx->d_inv_k, ctx->d_c1_k, ctx->d_c2_k,
-            ctx->d_Wx[1], ctx->d_Wy[1], ctx->d_Wz[1], ctx->d_S[1]);
-    } else {
-        const size_t qb = ctx->q_total[1] * sizeof(em_real_t);
-        cudaMemset(ctx->d_Wx[1], 0, qb);
-        cudaMemset(ctx->d_Wy[1], 0, qb);
-        cudaMemset(ctx->d_Wz[1], 0, qb);
-        cudaMemset(ctx->d_S[1], 0, qb);
-    }
+        /* Tier 1 (mid) */
+        if (ctx->d_mid_idx) {
+            const size_t owned_q = n_owned_tris * (size_t)ctx->n_pts[1];
+            const int blocks = (int)((owned_q + (size_t)threads - 1) / (size_t)threads);
+            kernel_march_sparse<<<blocks, threads>>>(
+                ctx->num_tris, ctx->obs_offset, ctx->obs_stride, n_owned_tris,
+                ctx->n_pts[1], deg_i, ctx->deg_count, ctx->s,
+                ctx->d_pos_x[1], ctx->d_pos_y[1], ctx->d_pos_z[1], ctx->d_aw[1],
+                ctx->d_has_rwg, ctx->d_mid_ptr, ctx->d_mid_idx,
+                ctx->d_Ex[1], ctx->d_Ey[1], ctx->d_Ez[1], ctx->d_D,
+                ctx->d_inv_k, ctx->d_c1_k, ctx->d_c2_k,
+                ctx->d_Wx[1], ctx->d_Wy[1], ctx->d_Wz[1], ctx->d_S[1]);
+        } else {
+            const size_t qb = ctx->q_total[1] * sizeof(em_real_t);
+            cudaMemset(ctx->d_Wx[1], 0, qb);
+            cudaMemset(ctx->d_Wy[1], 0, qb);
+            cudaMemset(ctx->d_Wz[1], 0, qb);
+            cudaMemset(ctx->d_S[1], 0, qb);
+        }
 
-    /* Tier 0 (near) */
-    if (ctx->d_near_idx) {
-        const int blocks = (int)((ctx->q_total[0] + (size_t)threads - 1) / (size_t)threads);
-        kernel_march_sparse<<<blocks, threads>>>(
-            ctx->num_tris, ctx->n_pts[0], deg_i, ctx->deg_count, ctx->s,
-            ctx->d_pos_x[0], ctx->d_pos_y[0], ctx->d_pos_z[0], ctx->d_aw[0],
-            ctx->d_has_rwg, ctx->d_near_ptr, ctx->d_near_idx,
-            ctx->d_Ex[0], ctx->d_Ey[0], ctx->d_Ez[0], ctx->d_D,
-            ctx->d_inv_k, ctx->d_c1_k, ctx->d_c2_k,
-            ctx->d_Wx[0], ctx->d_Wy[0], ctx->d_Wz[0], ctx->d_S[0]);
-    } else {
-        const size_t qb = ctx->q_total[0] * sizeof(em_real_t);
-        cudaMemset(ctx->d_Wx[0], 0, qb);
-        cudaMemset(ctx->d_Wy[0], 0, qb);
-        cudaMemset(ctx->d_Wz[0], 0, qb);
-        cudaMemset(ctx->d_S[0], 0, qb);
+        /* Tier 0 (near) */
+        if (ctx->d_near_idx) {
+            const size_t owned_q = n_owned_tris * (size_t)ctx->n_pts[0];
+            const int blocks = (int)((owned_q + (size_t)threads - 1) / (size_t)threads);
+            kernel_march_sparse<<<blocks, threads>>>(
+                ctx->num_tris, ctx->obs_offset, ctx->obs_stride, n_owned_tris,
+                ctx->n_pts[0], deg_i, ctx->deg_count, ctx->s,
+                ctx->d_pos_x[0], ctx->d_pos_y[0], ctx->d_pos_z[0], ctx->d_aw[0],
+                ctx->d_has_rwg, ctx->d_near_ptr, ctx->d_near_idx,
+                ctx->d_Ex[0], ctx->d_Ey[0], ctx->d_Ez[0], ctx->d_D,
+                ctx->d_inv_k, ctx->d_c1_k, ctx->d_c2_k,
+                ctx->d_Wx[0], ctx->d_Wy[0], ctx->d_Wz[0], ctx->d_S[0]);
+        } else {
+            const size_t qb = ctx->q_total[0] * sizeof(em_real_t);
+            cudaMemset(ctx->d_Wx[0], 0, qb);
+            cudaMemset(ctx->d_Wy[0], 0, qb);
+            cudaMemset(ctx->d_Wz[0], 0, qb);
+            cudaMemset(ctx->d_S[0], 0, qb);
+        }
     }
 
     if (cudaDeviceSynchronize() != cudaSuccess) return EM_ERR_SOLVER;

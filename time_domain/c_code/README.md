@@ -56,13 +56,36 @@ make clean && make USE_LAPACK=0 test
 # Build with CUDA cuSOLVER/cuBLAS enabled (on a machine with nvcc)
 make clean && make USE_CUDA=1
 
+# Build with Multi-VM / Multi-GPU MPI + NCCL + cuSOLVERMp enabled
+make clean && make USE_CUDA=1 USE_MPI=1 all build/test_mpi
+
 # Run AddressSanitizer + UndefinedBehaviorSanitizer checks
 make sanitize
 ```
 
+## Multi-VM / Multi-GPU Execution (`USE_MPI=1 USE_CUDA=1`)
+
+When built with `USE_CUDA=1 USE_MPI=1`, `c_code` distributes the dense matrices (`Z`, `alpha`, `beta`) in 2D block-cyclic layout across all MPI ranks (`N^2 / P` per GPU, zero full `N x N` allocation on any VM), factorizes and solves `Z` via NVIDIA `cuSOLVERMp` (`cusolverMpPotrf`/`cusolverMpPotrs` over NCCL), and splits GPU retarded marching cyclically across all GPUs:
+
+```bash
+# Ubuntu 24.04 / CUDA 12 prerequisites:
+#   sudo apt-get install -y openmpi-bin libopenmpi-dev libnccl-dev libcusolvermp0-dev-cuda-12
+make -C c_code USE_CUDA=1 USE_MPI=1 NVCC="nvcc -arch=sm_75" -j8 all build/test_mpi
+
+# Verify distributed vs CPU reference accuracy (from time_domain/):
+mpirun --hostfile hosts.txt -np 2 --map-by ppr:1:node \
+  -x NCCL_IB_DISABLE=1 -x NCCL_SOCKET_IFNAME=ens4 \
+  ./c_code/build/test_mpi
+
+# Run large problem across multiple GPU VMs (from time_domain/):
+mpirun --hostfile hosts.txt -np 2 --map-by ppr:1:node \
+  -x NCCL_IB_DISABLE=1 -x NCCL_SOCKET_IFNAME=ens4 \
+  ./c_code/build/em_mod examples/airbus_a380/planewave.cfg
+```
+
 ## CLI Usage
 
-All simulation parameters (`mesh`, `wire_radius`, `source`, `waveform`, `max_degree`, `scale_s`, `solver`, `threads`, `verbose`, and output paths/time grid) are configured in a `.cfg` file (see `examples/plate/planewave.cfg`, `examples/monopole_plate/wire_port.cfg`, and `examples/boeing_737/planewave.cfg`). Run from the repository root:
+All simulation parameters (`mesh`, `wire_radius`, `source`, `waveform`, `max_degree`, `scale_s`, `solver`, `threads`, `verbose`, and output paths/time grid) are configured in a `.cfg` file (see `examples/plate/planewave.cfg`, `examples/monopole_plate/wire_port.cfg`, and `examples/boeing_737/planewave.cfg`). Run from `time_domain/`:
 
 ```bash
 ./c_code/build/em_mod examples/plate/planewave.cfg

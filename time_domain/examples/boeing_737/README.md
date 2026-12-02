@@ -29,7 +29,7 @@ Full-scale Boeing 737 PEC surface mesh (`37.75 m` length along `+X` nose × `35.
 - **Original License:** Creative Commons Attribution 4.0 International (CC BY 4.0) — https://creativecommons.org/licenses/by/4.0/ (Copyright (c) 2026 `amvlab`).
 - **Conversion & EM Remeshing to Gmsh:** Extracted the triangle mesh from `B737_nologo.glb` (applying glTF node scale `0.01` and rotation), converted Y-up to standard aerospace Z-up coordinates (`+X` nose, `±Y` wingspan, `+Z` tail up), applied feature-preserving Botsch–Kobbelt isotropic surface remeshing with exact closest-point projection onto the CAD surface (`h_target = 1.00 m = λ/10 @ 30 MHz`, removing non-manifold edges and long rendering strips), ran Gmsh 4.15.2 (`Coherence Mesh`), tagged `Physical Surface("PEC_Boeing_737")`, and exported as MSH 4.1 ASCII (`Mesh.Binary = 0`).
 
-## Usage (from repository root)
+## Usage (from `time_domain/`)
 
 ```bash
 # Inspect mesh in Gmsh

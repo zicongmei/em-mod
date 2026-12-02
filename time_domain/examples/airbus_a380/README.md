@@ -20,7 +20,7 @@ Full-scale Airbus A380 PEC surface mesh (`72.39 m` length along `+X` nose × `78
 - **Original License:** Creative Commons Attribution 4.0 International (CC BY 4.0) — https://creativecommons.org/licenses/by/4.0/ (Copyright (c) 2026 `amvlab`).
 - **Conversion & EM Remeshing to Gmsh:** Extracted the raw millimeter-scale triangle mesh from `A380_nologo.glb`, converted to full-scale standard aerospace Z-up meters via the right-handed transform $(X, Y, Z) = (+y_{\text{raw}}, +x_{\text{raw}}, -z_{\text{raw}}) \times 10^{-3}$ (`+X` nose, `±Y` wingspan, `+Z` tail up), applied feature-preserving Botsch–Kobbelt isotropic surface remeshing with exact closest-point projection onto the CAD surface (`h_target = 1.00 m = λ/10 @ 30 MHz`, removing non-manifold edges and long rendering strips; outward normals verified by signed volume $+3{,}552\text{ m}^3$), ran Gmsh 4.15.2 (`Coherence Mesh`), tagged `Physical Surface("PEC_Airbus_A380")`, and exported as MSH 4.1 ASCII (`Mesh.Binary = 0`).
 
-## Usage (from repository root)
+## Usage (from `time_domain/`)
 
 ```bash
 # Inspect mesh in Gmsh

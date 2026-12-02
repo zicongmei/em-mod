@@ -1,4 +1,5 @@
 #include "mod_solver.h"
+#include "dist_solver.h"
 #include "laguerre.h"
 #include "march_cuda.h"
 #include "quadrature.h"
@@ -360,18 +361,51 @@ static inline void junc_eval_ray_t2(vec3_t ra, vec3_t fa, em_real_t da,
     *sum_b += inv_4pi * wt2 * cd2 * inv_qb2 * da * j1;
 }
 
+/* Matrix scatter target: supports both full N x N and 2D block-cyclic tiles. */
+typedef struct {
+    em_real_t *A;
+    em_real_t *B;
+    size_t N;
+    int distributed;
+    size_t mb;
+    size_t nb;
+    size_t nprow;
+    size_t npcol;
+    size_t myrow;
+    size_t mycol;
+    size_t lld;
+    size_t loc_n;
+} mat_target_t;
+
+static inline void target_add(const mat_target_t *t, size_t m, size_t n,
+                              em_real_t da, em_real_t db) {
+    if (!t->distributed) {
+        size_t idx = n * t->N + m;
+        #pragma omp atomic
+        t->A[idx] += da;
+        #pragma omp atomic
+        t->B[idx] += db;
+        return;
+    }
+    size_t br = m / t->mb;
+    if ((br % t->nprow) != t->myrow) return;
+    size_t bc = n / t->nb;
+    if ((bc % t->npcol) != t->mycol) return;
+    size_t lr = (br / t->nprow) * t->mb + (m % t->mb);
+    size_t lc = (bc / t->npcol) * t->nb + (n % t->nb);
+    size_t idx = lc * t->lld + lr;
+    #pragma omp atomic
+    t->A[idx] += da;
+    #pragma omp atomic
+    t->B[idx] += db;
+}
+
 /* Atomic symmetric scatter for self-element blocks (m <= n: diagonal added once). */
-static inline void scatter_sym(em_real_t *A, em_real_t *B, size_t N,
+static inline void scatter_sym(const mat_target_t *t,
                                size_t m, size_t n, em_real_t da, em_real_t db) {
-    #pragma omp atomic
-    A[n * N + m] += da;
-    #pragma omp atomic
-    B[n * N + m] += db;
+    target_add(t, m, n, da, db);
     if (m != n) {
-        #pragma omp atomic
-        A[m * N + n] += da;
-        #pragma omp atomic
-        B[m * N + n] += db;
+        target_add(t, n, m, da, db);
     }
 }
 
@@ -380,41 +414,34 @@ static inline void scatter_sym(em_real_t *A, em_real_t *B, size_t N,
  * Both (p, q) and (q, p) contribute, so when m == n (e.g., T_m^+ with T_m^-
  * or L_m^+ with L_m^-), the diagonal entry MUST receive 2*da and 2*db!
  */
-static inline void scatter_pair_both(em_real_t *A, em_real_t *B, size_t N,
+static inline void scatter_pair_both(const mat_target_t *t,
                                      size_t m, size_t n, em_real_t da,
                                      em_real_t db) {
     if (m == n) {
-        #pragma omp atomic
-        A[m * N + m] += EM_R(2.0) * da;
-        #pragma omp atomic
-        B[m * N + m] += EM_R(2.0) * db;
+        target_add(t, m, m, EM_R(2.0) * da, EM_R(2.0) * db);
     } else {
-        #pragma omp atomic
-        A[n * N + m] += da;
-        #pragma omp atomic
-        B[n * N + m] += db;
-        #pragma omp atomic
-        A[m * N + n] += da;
-        #pragma omp atomic
-        B[m * N + n] += db;
+        target_add(t, m, n, da, db);
+        target_add(t, n, m, da, db);
     }
 }
 
 /* ---------------- Phase 1: Assemble alpha, beta, Z ---------------- */
 
-int em_mod_assemble_matrices(const em_geom_t *g, const em_basis_set_t *b,
-                             const em_mod_config_t *cfg, em_real_t s,
-                             em_real_t *alpha_colmajor,
-                             em_real_t *beta_colmajor,
-                             em_real_t *Z_colmajor) {
-    if (!g || !b || !cfg || s <= EM_R(0.0) || !alpha_colmajor ||
-        !beta_colmajor) {
+static int assemble_matrices_into(const em_geom_t *g, const em_basis_set_t *b,
+                                  const em_mod_config_t *cfg, em_real_t s,
+                                  const mat_target_t *tgt,
+                                  em_real_t *Z_out) {
+    if (!g || !b || !cfg || s <= EM_R(0.0) || !tgt) {
         return EM_ERR_INVALID_ARG;
     }
 
-    size_t N = b->num_total;
-    memset(alpha_colmajor, 0, N * N * sizeof(em_real_t));
-    memset(beta_colmajor, 0, N * N * sizeof(em_real_t));
+    size_t loc_elems = tgt->distributed ? (tgt->lld * tgt->loc_n)
+                                        : (tgt->N * tgt->N);
+    if (loc_elems > 0) {
+        if (!tgt->A || !tgt->B) return EM_ERR_INVALID_ARG;
+        memset(tgt->A, 0, loc_elems * sizeof(em_real_t));
+        memset(tgt->B, 0, loc_elems * sizeof(em_real_t));
+    }
 
     em_real_t kappa = s / (EM_R(2.0) * EM_C0);
     em_real_t inv_4pi = EM_R(1.0) / (EM_R(4.0) * EM_PI);
@@ -438,14 +465,47 @@ int em_mod_assemble_matrices(const em_geom_t *g, const em_basis_set_t *b,
 
     /* 1. Triangle-Triangle (RWG-RWG) */
     if (g->num_tris > 0 && b->num_rwg > 0) {
+        uint8_t *tri_r_act = NULL;
+        uint8_t *tri_c_act = NULL;
+        if (tgt->distributed) {
+            tri_r_act = (uint8_t *)calloc(g->num_tris, sizeof(uint8_t));
+            tri_c_act = (uint8_t *)calloc(g->num_tris, sizeof(uint8_t));
+            if (!tri_r_act || !tri_c_act) {
+                free(tri_r_act);
+                free(tri_c_act);
+                for (int k = 0; k < 3; ++k) free_tri_tier(&tri_tiers[k]);
+                for (int k = 0; k < 2; ++k) free_seg_tier(&seg_tiers[k]);
+                free_junc_rings(jrings, b->num_junc);
+                return EM_ERR_ALLOC;
+            }
+            for (size_t p = 0; p < g->num_tris; ++p) {
+                const em_tri_inc_t *inc_p = &b->tri_inc[p];
+                for (int im = 0; im < inc_p->count; ++im) {
+                    size_t m = (size_t)inc_p->basis_idx[im];
+                    if (((m / tgt->mb) % tgt->nprow) == tgt->myrow) {
+                        tri_r_act[p] = 1u;
+                    }
+                    if (((m / tgt->nb) % tgt->npcol) == tgt->mycol) {
+                        tri_c_act[p] = 1u;
+                    }
+                }
+            }
+        }
+
         #pragma omp parallel for schedule(dynamic, 4)
         for (size_t p = 0; p < g->num_tris; ++p) {
             const em_tri_inc_t *inc_p = &b->tri_inc[p];
             if (inc_p->count == 0) continue;
+            if (tgt->distributed && !tri_r_act[p] && !tri_c_act[p]) continue;
 
             for (size_t q = p; q < g->num_tris; ++q) {
                 const em_tri_inc_t *inc_q = &b->tri_inc[q];
                 if (inc_q->count == 0) continue;
+                if (tgt->distributed) {
+                    int want_pq = (tri_r_act[p] && tri_c_act[q]);
+                    int want_qp = (p != q) && (tri_r_act[q] && tri_c_act[p]);
+                    if (!want_pq && !want_qp) continue;
+                }
 
                 int tier = classify_tri_pair(g, p, q, cfg->near_ratio,
                                              cfg->mid_ratio);
@@ -592,8 +652,7 @@ int em_mod_assemble_matrices(const em_geom_t *g, const em_basis_set_t *b,
                                                         pa[in * nq_b + im]);
                             em_real_t db = EM_R(0.5) * (pb[im * nq_b + in] +
                                                         pb[in * nq_b + im]);
-                            scatter_sym(alpha_colmajor, beta_colmajor, N,
-                                        (size_t)m, (size_t)n, da, db);
+                            scatter_sym(tgt, (size_t)m, (size_t)n, da, db);
                         }
                     }
                 } else {
@@ -601,8 +660,7 @@ int em_mod_assemble_matrices(const em_geom_t *g, const em_basis_set_t *b,
                         int m = inc_p->basis_idx[im];
                         for (int in = 0; in < nq_b; ++in) {
                             int n = inc_q->basis_idx[in];
-                            scatter_pair_both(alpha_colmajor, beta_colmajor, N,
-                                              (size_t)m, (size_t)n,
+                            scatter_pair_both(tgt, (size_t)m, (size_t)n,
                                               pa[im * nq_b + in],
                                               pb[im * nq_b + in]);
                         }
@@ -615,6 +673,8 @@ int em_mod_assemble_matrices(const em_geom_t *g, const em_basis_set_t *b,
                 }
             }
         }
+        free(tri_r_act);
+        free(tri_c_act);
     }
 
     /* 2. Segment-Segment (WIRE & JUNCTION wire halves) */
@@ -750,8 +810,7 @@ int em_mod_assemble_matrices(const em_geom_t *g, const em_basis_set_t *b,
                                                         pa[in * nv_b + im]);
                             em_real_t db = EM_R(0.5) * (pb[im * nv_b + in] +
                                                         pb[in * nv_b + im]);
-                            scatter_sym(alpha_colmajor, beta_colmajor, N,
-                                        (size_t)m, (size_t)n, da, db);
+                            scatter_sym(tgt, (size_t)m, (size_t)n, da, db);
                         }
                     }
                 } else {
@@ -759,8 +818,7 @@ int em_mod_assemble_matrices(const em_geom_t *g, const em_basis_set_t *b,
                         int m = inc_u->basis_idx[im];
                         for (int in = 0; in < nv_b; ++in) {
                             int n = inc_v->basis_idx[in];
-                            scatter_pair_both(alpha_colmajor, beta_colmajor, N,
-                                              (size_t)m, (size_t)n,
+                            scatter_pair_both(tgt, (size_t)m, (size_t)n,
                                               pa[im * nv_b + in],
                                               pb[im * nv_b + in]);
                         }
@@ -905,9 +963,8 @@ int em_mod_assemble_matrices(const em_geom_t *g, const em_basis_set_t *b,
                     int m = inc_p->basis_idx[im];
                     for (int in = 0; in < nv_b; ++in) {
                         int n = inc_v->basis_idx[in];
-                        scatter_sym(alpha_colmajor, beta_colmajor, N,
-                                    (size_t)m, (size_t)n, pa[im * nv_b + in],
-                                    pb[im * nv_b + in]);
+                        scatter_sym(tgt, (size_t)m, (size_t)n,
+                                    pa[im * nv_b + in], pb[im * nv_b + in]);
                     }
                 }
                 if (max_sz > 16) {
@@ -1036,8 +1093,7 @@ int em_mod_assemble_matrices(const em_geom_t *g, const em_basis_set_t *b,
 
                     for (int in = 0; in < nq_b; ++in) {
                         int n = inc_q->basis_idx[in];
-                        scatter_sym(alpha_colmajor, beta_colmajor, N, m_junc,
-                                    (size_t)n, pa[in], pb[in]);
+                        scatter_sym(tgt, m_junc, (size_t)n, pa[in], pb[in]);
                     }
                     if (nq_b > 8) {
                         free(pa);
@@ -1151,13 +1207,9 @@ int em_mod_assemble_matrices(const em_geom_t *g, const em_basis_set_t *b,
                      * <f_J^wire, f_J^surf> BOTH contribute to the diagonal!
                      */
                     if (n == m_junc) {
-                        alpha_colmajor[m_junc * N + m_junc] +=
-                            EM_R(2.0) * pa[in];
-                        beta_colmajor[m_junc * N + m_junc] +=
-                            EM_R(2.0) * pb[in];
+                        scatter_pair_both(tgt, m_junc, m_junc, pa[in], pb[in]);
                     } else {
-                        scatter_sym(alpha_colmajor, beta_colmajor, N, m_junc, n,
-                                    pa[in], pb[in]);
+                        scatter_sym(tgt, m_junc, n, pa[in], pb[in]);
                     }
                 }
                 if (nv_b > 8) {
@@ -1247,8 +1299,7 @@ int em_mod_assemble_matrices(const em_geom_t *g, const em_basis_set_t *b,
                         sum_b += gval * da * r1->div_dS[b_pt];
                     }
                 }
-                scatter_sym(alpha_colmajor, beta_colmajor, N, j_offset + j1,
-                            j_offset + j1, sum_a, sum_b);
+                scatter_sym(tgt, j_offset + j1, j_offset + j1, sum_a, sum_b);
             }
 
             /* Distinct junctions j1 < j2 */
@@ -1272,20 +1323,18 @@ int em_mod_assemble_matrices(const em_geom_t *g, const em_basis_set_t *b,
                         sum_b += gval * da * r2->div_dS[b_pt];
                     }
                 }
-                scatter_sym(alpha_colmajor, beta_colmajor, N, j_offset + j1,
-                            j_offset + j2, sum_a, sum_b);
+                scatter_sym(tgt, j_offset + j1, j_offset + j2, sum_a, sum_b);
             }
         }
         em_line_quad_free(&jgl);
     }
 
-    if (Z_colmajor) {
+    if (Z_out && loc_elems > 0) {
         em_real_t c_a = EM_R(0.25) * (s * EM_MU0) * s;
         em_real_t c_b = EM_R(1.0) / EM_EPS0;
-        size_t nn = N * N;
         #pragma omp parallel for schedule(static)
-        for (size_t idx = 0; idx < nn; ++idx) {
-            Z_colmajor[idx] = c_a * alpha_colmajor[idx] + c_b * beta_colmajor[idx];
+        for (size_t idx = 0; idx < loc_elems; ++idx) {
+            Z_out[idx] = c_a * tgt->A[idx] + c_b * tgt->B[idx];
         }
     }
 
@@ -1293,6 +1342,23 @@ int em_mod_assemble_matrices(const em_geom_t *g, const em_basis_set_t *b,
     for (int k = 0; k < 2; ++k) free_seg_tier(&seg_tiers[k]);
     free_junc_rings(jrings, b->num_junc);
     return EM_OK;
+}
+
+int em_mod_assemble_matrices(const em_geom_t *g, const em_basis_set_t *b,
+                             const em_mod_config_t *cfg, em_real_t s,
+                             em_real_t *alpha_colmajor,
+                             em_real_t *beta_colmajor,
+                             em_real_t *Z_colmajor) {
+    if (!g || !b || !cfg || !alpha_colmajor || !beta_colmajor) {
+        return EM_ERR_INVALID_ARG;
+    }
+    mat_target_t tgt;
+    memset(&tgt, 0, sizeof(tgt));
+    tgt.A = alpha_colmajor;
+    tgt.B = beta_colmajor;
+    tgt.N = b->num_total;
+    tgt.distributed = 0;
+    return assemble_matrices_into(g, b, cfg, s, &tgt, Z_colmajor);
 }
 
 /* ---------------- Phase 2: Fused Non-Singular MOD Marching ---------------- */
@@ -1752,52 +1818,150 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
     em_real_t c_a = EM_R(0.25) * (s * EM_MU0) * s;
     em_real_t c_b = EM_R(1.0) / EM_EPS0;
 
-    /* Allocate matrices & solution storage */
-    em_real_t *alpha = (em_real_t *)malloc(N * N * sizeof(em_real_t));
-    em_real_t *beta = (em_real_t *)malloc(N * N * sizeof(em_real_t));
-    em_real_t *Z = (em_real_t *)malloc(N * N * sizeof(em_real_t));
+    int mpi_rank = 0;
+    int mpi_size = 1;
+    int use_dist = 0;
+#ifdef EM_ENABLE_MPI
+    em_dist_get_rank_size(&mpi_rank, &mpi_size);
+    if (!cfg.backend || cfg.backend[0] == '\0' ||
+        strcmp(cfg.backend, "auto") == 0 ||
+        strcmp(cfg.backend, "cuda") == 0 ||
+        strcmp(cfg.backend, "mpi") == 0 ||
+        strcmp(cfg.backend, "cusolvermp") == 0) {
+        use_dist = 1;
+    }
+    em_dist_layout_t dist_lay;
+    memset(&dist_lay, 0, sizeof(dist_lay));
+    em_dist_ctx_t *dist_ctx = NULL;
+    em_real_t *alpha_loc = NULL;
+    em_real_t *beta_loc = NULL;
+    em_real_t *Z_loc = NULL;
+    em_real_t *gamma_march = NULL;
+    em_real_t *mv_tmp = NULL;
+#endif
+    size_t obs_offset = use_dist ? (size_t)mpi_rank : 0;
+    size_t obs_stride = use_dist ? (size_t)mpi_size : 1;
+
     em_real_t *Omega = (em_real_t *)malloc(deg_count * N * sizeof(em_real_t));
     em_real_t *u_all = (em_real_t *)calloc(deg_count * N, sizeof(em_real_t));
-    if (!alpha || !beta || !Z || !Omega || !u_all) {
-        free(alpha); free(beta); free(Z); free(Omega); free(u_all);
+    if (!Omega || !u_all) {
+        free(Omega); free(u_all);
         return EM_ERR_ALLOC;
     }
 
-    /* Step 1: Assemble alpha, beta, Z */
-    double t0 = wall_time_sec();
-    int rc = em_mod_assemble_matrices(g, b, &cfg, s, alpha, beta, Z);
-    sol->time_assemble_z = wall_time_sec() - t0;
-    if (rc != EM_OK) {
-        free(alpha); free(beta); free(Z); free(Omega); free(u_all);
-        return rc;
-    }
-
-    /* Step 2: Hand Z, alpha, beta to pluggable linsolve package & factorize Z once */
-    t0 = wall_time_sec();
     em_linsolver_t *solver = NULL;
     em_matop_t *op_alpha = NULL;
     em_matop_t *op_beta = NULL;
+    int rc = EM_OK;
+    double t0 = 0.0;
 
-    int lrc = em_linsolver_create(cfg.backend, N, EM_LS_SYMMETRIC_PD, &solver);
-    if (lrc == EM_LS_OK) lrc = em_linsolver_factorize(solver, Z);
-    if (lrc == EM_LS_OK) lrc = em_matop_create(cfg.backend, N, 1, alpha, &op_alpha);
-    if (lrc == EM_LS_OK) lrc = em_matop_create(cfg.backend, N, 1, beta, &op_beta);
-    sol->time_factorize = wall_time_sec() - t0;
-    sol->backend_used = solver ? em_linsolver_backend_name(solver) : "none";
-    sol->precision_used = EM_REAL_NAME;
+    if (!use_dist) {
+        /* Single-node path: allocate full N x N matrices */
+        em_real_t *alpha = (em_real_t *)malloc(N * N * sizeof(em_real_t));
+        em_real_t *beta = (em_real_t *)malloc(N * N * sizeof(em_real_t));
+        em_real_t *Z = (em_real_t *)malloc(N * N * sizeof(em_real_t));
+        if (!alpha || !beta || !Z) {
+            free(alpha); free(beta); free(Z); free(Omega); free(u_all);
+            return EM_ERR_ALLOC;
+        }
 
-    /* Host copies of alpha, beta, Z are no longer needed once copied into linsolve */
-    free(alpha);
-    free(beta);
-    free(Z);
+        /* Step 1: Assemble alpha, beta, Z */
+        t0 = wall_time_sec();
+        rc = em_mod_assemble_matrices(g, b, &cfg, s, alpha, beta, Z);
+        sol->time_assemble_z = wall_time_sec() - t0;
+        if (rc != EM_OK) {
+            free(alpha); free(beta); free(Z); free(Omega); free(u_all);
+            return rc;
+        }
 
-    if (lrc != EM_LS_OK) {
-        em_linsolver_destroy(solver);
-        em_matop_destroy(op_alpha);
-        em_matop_destroy(op_beta);
-        free(Omega);
-        free(u_all);
-        return EM_ERR_SOLVER;
+        /* Step 2: Hand Z, alpha, beta to pluggable linsolve package & factorize Z once */
+        t0 = wall_time_sec();
+        int lrc = em_linsolver_create(cfg.backend, N, EM_LS_SYMMETRIC_PD, &solver);
+        if (lrc == EM_LS_OK) lrc = em_linsolver_factorize(solver, Z);
+        free(Z);
+        if (lrc == EM_LS_OK) lrc = em_matop_create(cfg.backend, N, 1, alpha, &op_alpha);
+        free(alpha);
+        if (lrc == EM_LS_OK) lrc = em_matop_create(cfg.backend, N, 1, beta, &op_beta);
+        free(beta);
+        sol->time_factorize = wall_time_sec() - t0;
+        sol->backend_used = solver ? em_linsolver_backend_name(solver) : "none";
+        sol->precision_used = EM_REAL_NAME;
+
+        if (lrc != EM_LS_OK) {
+            em_linsolver_destroy(solver);
+            em_matop_destroy(op_alpha);
+            em_matop_destroy(op_beta);
+            free(Omega);
+            free(u_all);
+            return EM_ERR_SOLVER;
+        }
+    } else {
+#ifdef EM_ENABLE_MPI
+        /* Distributed multi-VM MPI + NCCL + cuSOLVERMp path (zero full N x N allocation) */
+        em_dist_choose_layout(N, mpi_rank, mpi_size, &dist_lay);
+        size_t loc_elems = dist_lay.lld * dist_lay.loc_n;
+        size_t alloc_elems = (loc_elems > 0) ? loc_elems : 1;
+
+        alpha_loc = (em_real_t *)malloc(alloc_elems * sizeof(em_real_t));
+        beta_loc = (em_real_t *)malloc(alloc_elems * sizeof(em_real_t));
+        Z_loc = (em_real_t *)malloc(alloc_elems * sizeof(em_real_t));
+        gamma_march = (em_real_t *)malloc(N * sizeof(em_real_t));
+        mv_tmp = (em_real_t *)malloc(N * sizeof(em_real_t));
+        if (!alpha_loc || !beta_loc || !Z_loc || !gamma_march || !mv_tmp) {
+            free(alpha_loc); free(beta_loc); free(Z_loc);
+            free(gamma_march); free(mv_tmp);
+            free(Omega); free(u_all);
+            return EM_ERR_ALLOC;
+        }
+
+        /* Step 1: Assemble ONLY this rank's 2D block-cyclic tile of alpha, beta, Z */
+        em_dist_barrier();
+        t0 = wall_time_sec();
+        mat_target_t dtgt;
+        memset(&dtgt, 0, sizeof(dtgt));
+        dtgt.A = alpha_loc;
+        dtgt.B = beta_loc;
+        dtgt.N = N;
+        dtgt.distributed = 1;
+        dtgt.mb = dist_lay.mb;
+        dtgt.nb = dist_lay.nb;
+        dtgt.nprow = (size_t)dist_lay.nprow;
+        dtgt.npcol = (size_t)dist_lay.npcol;
+        dtgt.myrow = (size_t)dist_lay.myrow;
+        dtgt.mycol = (size_t)dist_lay.mycol;
+        dtgt.lld = dist_lay.lld;
+        dtgt.loc_n = dist_lay.loc_n;
+
+        rc = assemble_matrices_into(g, b, &cfg, s, &dtgt, Z_loc);
+        em_dist_barrier();
+        sol->time_assemble_z = wall_time_sec() - t0;
+        if (rc != EM_OK) {
+            free(alpha_loc); free(beta_loc); free(Z_loc);
+            free(gamma_march); free(mv_tmp);
+            free(Omega); free(u_all);
+            return rc;
+        }
+
+        /* Step 2: Initialize NCCL + cuSOLVERMp & factorize distributed Z once */
+        em_dist_barrier();
+        t0 = wall_time_sec();
+        rc = em_dist_create(&dist_lay, &dist_ctx);
+        if (rc == EM_OK) rc = em_dist_factorize_z(dist_ctx, Z_loc);
+        free(Z_loc);
+        Z_loc = NULL;
+        em_dist_barrier();
+        sol->time_factorize = wall_time_sec() - t0;
+        sol->backend_used = dist_ctx ? em_dist_backend_name(dist_ctx) : "none";
+        sol->precision_used = EM_REAL_NAME;
+
+        if (rc != EM_OK) {
+            em_dist_destroy(dist_ctx);
+            free(alpha_loc); free(beta_loc);
+            free(gamma_march); free(mv_tmp);
+            free(Omega); free(u_all);
+            return rc;
+        }
+#endif
     }
 
     /* Step 3: Assemble temporally & spatially tested excitation Omega_{m,i} */
@@ -1809,6 +1973,11 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
         em_linsolver_destroy(solver);
         em_matop_destroy(op_alpha);
         em_matop_destroy(op_beta);
+#ifdef EM_ENABLE_MPI
+        em_dist_destroy(dist_ctx);
+        free(alpha_loc); free(beta_loc);
+        free(gamma_march); free(mv_tmp);
+#endif
         free(Omega);
         free(u_all);
         return rc;
@@ -1938,7 +2107,7 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
         }
 #ifdef EM_ENABLE_CUDA
         if (rc == EM_OK && sol->backend_used &&
-            strcmp(sol->backend_used, "cuda") == 0) {
+            strncmp(sol->backend_used, "cuda", 4) == 0) {
             int n_pts_arr[3] = {tri_tiers[0].n_pts, tri_tiers[1].n_pts,
                                 tri_tiers[2].n_pts};
             const em_real_t *px_arr[3] = {pos_x[0], pos_x[1], pos_x[2]};
@@ -1953,6 +2122,8 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
                 tri_csr.mid_ptr, tri_csr.mid_idx, tri_csr.nnz_mid, I, s,
                 &march_cuda);
             if (crc == EM_OK) {
+                em_march_cuda_set_obs_partition(march_cuda, obs_offset,
+                                                obs_stride);
                 slice_D = (em_real_t *)calloc(g->num_tris, sizeof(em_real_t));
                 if (!slice_D) rc = EM_ERR_ALLOC;
                 for (int tier = 0; tier < 3 && rc == EM_OK; ++tier) {
@@ -1976,10 +2147,25 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
                         rc = EM_ERR_ALLOC;
                     }
                 }
+            } else if (use_dist) {
+                rc = crc;
             }
         }
 #endif
     }
+
+#ifdef EM_ENABLE_MPI
+    if (rc == EM_OK && use_dist) {
+        /* Upload alpha_loc/beta_loc AFTER march_cuda reserves its ~1 GiB VRAM */
+        double t_ab = wall_time_sec();
+        rc = em_dist_set_alpha_beta(dist_ctx, alpha_loc, beta_loc, cfg.verbose);
+        free(alpha_loc);
+        free(beta_loc);
+        alpha_loc = NULL;
+        beta_loc = NULL;
+        sol->time_factorize += (wall_time_sec() - t_ab);
+    }
+#endif
 
     if (rc == EM_OK && g->num_segs > 0 &&
         (b->num_wire > 0 || b->num_junc > 0)) {
@@ -2029,12 +2215,20 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
         em_linsolver_destroy(solver);
         em_matop_destroy(op_alpha);
         em_matop_destroy(op_beta);
+#ifdef EM_ENABLE_MPI
+        em_dist_destroy(dist_ctx);
+        free(alpha_loc); free(beta_loc);
+        free(gamma_march); free(mv_tmp);
+#endif
         free(Omega);
         free(u_all);
         return rc;
     }
 
     /* Step 5: Marching-on-in-Degree loop i = 0 .. I */
+#ifdef EM_ENABLE_MPI
+    if (use_dist) em_dist_barrier();
+#endif
     t0 = wall_time_sec();
     size_t j_offset = b->num_rwg + b->num_wire;
 
@@ -2042,7 +2236,7 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
         /* 5a. Start RHS with Omega_{:,i} */
         memcpy(gamma, Omega + (size_t)i * N, N * sizeof(em_real_t));
 
-        /* 5b. Subtract exact singular j=i history via linsolve symmetric matvec */
+        /* 5b. Subtract exact singular j=i history via symmetric matvec */
         if (i >= 1) {
             const em_real_t *u_im1 = u_all + (size_t)(i - 1) * N;
             const em_real_t *u_im2 =
@@ -2053,8 +2247,24 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
                 e_tilde[n] = um2 + EM_R(2.0) * um1;
                 d_tilde[n] = um2 - EM_R(2.0) * um1;
             }
-            em_matop_matvec(op_alpha, -c_a, e_tilde, EM_R(1.0), gamma);
-            em_matop_matvec(op_beta, -c_b, d_tilde, EM_R(1.0), gamma);
+            if (!use_dist) {
+                em_matop_matvec(op_alpha, -c_a, e_tilde, EM_R(1.0), gamma);
+                em_matop_matvec(op_beta, -c_b, d_tilde, EM_R(1.0), gamma);
+            } else {
+#ifdef EM_ENABLE_MPI
+                rc = em_dist_matvec_alpha(dist_ctx, e_tilde, mv_tmp);
+                if (rc != EM_OK) break;
+                for (size_t n = 0; n < N; ++n) gamma[n] -= c_a * mv_tmp[n];
+                rc = em_dist_matvec_beta(dist_ctx, d_tilde, mv_tmp);
+                if (rc != EM_OK) break;
+                for (size_t n = 0; n < N; ++n) gamma[n] -= c_b * mv_tmp[n];
+                memset(gamma_march, 0, N * sizeof(em_real_t));
+#endif
+            }
+            em_real_t *g_acc = gamma;
+#ifdef EM_ENABLE_MPI
+            if (use_dist) g_acc = gamma_march;
+#endif
 
             /* 5c. Non-singular j < i fused retarded history across all element pairs */
 
@@ -2238,7 +2448,7 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
                 }
 
                 #pragma omp parallel for schedule(dynamic, 4)
-                for (size_t p = 0; p < g->num_tris; ++p) {
+                for (size_t p = obs_offset; p < g->num_tris; p += obs_stride) {
                     const em_tri_inc_t *inc_p = &b->tri_inc[p];
                     if (inc_p->count == 0) continue;
 
@@ -2519,7 +2729,7 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
                         int m = inc_p->basis_idx[im];
                         em_real_t contrib = -(c_a * pk[im] + c_b * ph[im]);
                         #pragma omp atomic
-                        gamma[m] += contrib;
+                        g_acc[m] += contrib;
                     }
                     if (np_b > 8) {
                         free(pk);
@@ -2531,7 +2741,7 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
             /* (ii) Observation on wire segments (WIRE + JUNCTION wire halves) */
             if (g->num_segs > 0 && (b->num_wire > 0 || b->num_junc > 0)) {
                 #pragma omp parallel for schedule(dynamic, 4)
-                for (size_t u = 0; u < g->num_segs; ++u) {
+                for (size_t u = obs_offset; u < g->num_segs; u += obs_stride) {
                     const em_seg_inc_t *inc_u = &b->seg_inc[u];
                     if (inc_u->count == 0) continue;
 
@@ -2684,7 +2894,7 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
                         int m = inc_u->basis_idx[im];
                         em_real_t contrib = -(c_a * pk[im] + c_b * ph[im]);
                         #pragma omp atomic
-                        gamma[m] += contrib;
+                        g_acc[m] += contrib;
                     }
                     if (nu_b > 8) {
                         free(pk);
@@ -2694,7 +2904,7 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
             }
 
             /* (iii) Observation on junction surface attachment rings */
-            for (size_t j = 0; j < b->num_junc; ++j) {
+            for (size_t j = obs_offset; j < b->num_junc; j += obs_stride) {
                 const junc_ring_pts_t *jr = &jrings[j];
                 vec3_t vj = b->junc[j].junc_pos;
                 em_real_t a1 = b->junc[j].wire_radius;
@@ -2782,16 +2992,38 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
                     h_sum += da * Sa;
                 }
 
-                gamma[j_offset + j] -= (c_a * k_sum + c_b * h_sum);
+                g_acc[j_offset + j] -= (c_a * k_sum + c_b * h_sum);
             }
+
+#ifdef EM_ENABLE_MPI
+            if (use_dist) {
+                rc = em_dist_allreduce_sum(gamma_march, N);
+                if (rc != EM_OK) break;
+                for (size_t m = 0; m < N; ++m) {
+                    gamma[m] += gamma_march[m];
+                }
+            }
+#endif
         }
 
-        /* 5d. Solve Z * u_{:,i} = gamma_{:,i} via pluggable linear solver */
+        /* 5d. Solve Z * u_{:,i} = gamma_{:,i} via pluggable or distributed solver */
         em_real_t *u_i = u_all + (size_t)i * N;
-        lrc = em_linsolver_solve(solver, gamma, u_i);
-        if (lrc != EM_LS_OK) {
-            rc = EM_ERR_SOLVER;
-            break;
+        if (!use_dist) {
+            int lrc = em_linsolver_solve(solver, gamma, u_i);
+            if (lrc != EM_LS_OK) {
+                rc = EM_ERR_SOLVER;
+                break;
+            }
+        } else {
+#ifdef EM_ENABLE_MPI
+            rc = em_dist_solve_z(dist_ctx, gamma, u_i);
+            if (rc != EM_OK) break;
+            if (cfg.verbose && mpi_rank == 0 && (i == 1 || (i % 10) == 0 || i == I)) {
+                printf("[em-mod-mpi] degree %d/%d (march elapsed %.1fs)\n",
+                       i, I, wall_time_sec() - t0);
+                fflush(stdout);
+            }
+#endif
         }
 
         /* 5e. Compute e_{n,i}, d_{n,i} (Eqs. 3.8-3.9) and populate history degree i */
@@ -2900,6 +3132,9 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
             d_junc[j * deg_count + (size_t)i] = d_cur[j_offset + j];
         }
     }
+#ifdef EM_ENABLE_MPI
+    if (use_dist) em_dist_barrier();
+#endif
     sol->time_march = wall_time_sec() - t0;
 
     /* Cleanup temporaries */
@@ -2952,6 +3187,13 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
     em_linsolver_destroy(solver);
     em_matop_destroy(op_alpha);
     em_matop_destroy(op_beta);
+#ifdef EM_ENABLE_MPI
+    em_dist_destroy(dist_ctx);
+    free(alpha_loc);
+    free(beta_loc);
+    free(gamma_march);
+    free(mv_tmp);
+#endif
     free(Omega);
 
     if (rc != EM_OK) {
@@ -2964,15 +3206,20 @@ int em_mod_solve(const em_geom_t *g, const em_basis_set_t *b,
     sol->s = s;
     sol->u = u_all;
 
-    if (cfg.verbose) {
+    if (cfg.verbose && mpi_rank == 0) {
         printf("[em-mod] N=%zu (rwg=%zu, wire=%zu, junc=%zu), I=%d, s=%.6e, "
-               "precision=%s, backend=%s\n",
+               "precision=%s, backend=%s",
                N, b->num_rwg, b->num_wire, b->num_junc, I, (double)s,
                sol->precision_used, sol->backend_used);
+        if (use_dist) {
+            printf(" (ranks=%d)", mpi_size);
+        }
+        printf("\n");
         printf("[em-mod] timing (s): assemble_Z=%.3f, factorize=%.3f, "
                "omega=%.3f, march=%.3f\n",
                sol->time_assemble_z, sol->time_factorize, sol->time_omega,
                sol->time_march);
+        fflush(stdout);
     }
 
     return EM_OK;

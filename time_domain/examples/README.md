@@ -1,6 +1,6 @@
 # `examples/` — Shared Gmsh `.msh` Geometries, Job Configs & Reference Outputs
 
-Each example lives in its own subdirectory and is shared across all three solvers (`c_code/`, `cpp_code/`, `python_code/`) and post-processing utilities (`utils/`). Run all commands from the repository root.
+Each example lives in its own subdirectory and is shared across all three solvers (`c_code/`, `cpp_code/`, `python_code/`) and post-processing utilities (`utils/`). Run all commands from `time_domain/`.
 
 | Example Subdirectory | Geometry | Elements & Unknowns | Job Config | Reference Outputs |
 | --- | --- | --- | --- | --- |

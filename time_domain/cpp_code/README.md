@@ -50,7 +50,7 @@ make sanitize                # AddressSanitizer + UndefinedBehaviorSanitizer che
 
 ## CLI Usage
 
-All mesh (`Gmsh .msh`), excitation, solver (`max_degree`, `scale_s`, `solver`, `threads`, `verbose`), and output parameters are configured inside a `.cfg` file. Run from the repository root using shared `examples/`:
+All mesh (`Gmsh .msh`), excitation, solver (`max_degree`, `scale_s`, `solver`, `threads`, `verbose`), and output parameters are configured inside a `.cfg` file. Run from `time_domain/` using shared `examples/`:
 
 ```bash
 ./cpp_code/build/em_mod_cpp examples/plate/planewave.cfg

@@ -10,6 +10,10 @@
 #include <string.h>
 #include <strings.h>
 
+#ifdef EM_ENABLE_MPI
+#include <mpi.h>
+#endif
+
 typedef struct {
     char mesh_path[512];
     em_real_t wire_radius;
@@ -258,19 +262,21 @@ static void print_usage(const char *prog) {
             prog, EM_REAL_NAME, prog);
 }
 
-int main(int argc, char **argv) {
+static int run_app(int argc, char **argv, int mpi_rank) {
     const char *config_path = NULL;
     if (argc == 2) {
         if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
-            print_usage(argv[0]);
+            if (mpi_rank == 0) print_usage(argv[0]);
             return 0;
         }
         if (argv[1][0] == '-') {
-            fprintf(stderr,
-                    "Error: unknown option '%s'. Pass only a config file; "
-                    "set all parameters inside the .cfg file.\n",
-                    argv[1]);
-            print_usage(argv[0]);
+            if (mpi_rank == 0) {
+                fprintf(stderr,
+                        "Error: unknown option '%s'. Pass only a config file; "
+                        "set all parameters inside the .cfg file.\n",
+                        argv[1]);
+                print_usage(argv[0]);
+            }
             return 1;
         }
         config_path = argv[1];
@@ -278,7 +284,7 @@ int main(int argc, char **argv) {
                (strcmp(argv[1], "--config") == 0 || strcmp(argv[1], "-c") == 0)) {
         config_path = argv[2];
     } else {
-        print_usage(argv[0]);
+        if (mpi_rank == 0) print_usage(argv[0]);
         return 1;
     }
 
@@ -383,37 +389,39 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* 5. Output basis function weights only */
-    if (cfg.out_laguerre_csv[0] != '\0') {
-        rc = em_io_write_laguerre_weights_csv(&basis, &sol,
-                                              cfg.out_laguerre_csv);
-        if (rc != EM_OK) {
-            fprintf(stderr, "Error: failed to write '%s'\n",
-                    cfg.out_laguerre_csv);
-        } else if (cfg.mod_cfg.verbose) {
-            printf("[em-mod] wrote Laguerre weights -> %s\n",
-                   cfg.out_laguerre_csv);
+    /* 5. Output basis function weights only (rank 0 in MPI mode) */
+    if (mpi_rank == 0) {
+        if (cfg.out_laguerre_csv[0] != '\0') {
+            rc = em_io_write_laguerre_weights_csv(&basis, &sol,
+                                                  cfg.out_laguerre_csv);
+            if (rc != EM_OK) {
+                fprintf(stderr, "Error: failed to write '%s'\n",
+                        cfg.out_laguerre_csv);
+            } else if (cfg.mod_cfg.verbose) {
+                printf("[em-mod] wrote Laguerre weights -> %s\n",
+                       cfg.out_laguerre_csv);
+            }
         }
-    }
-    if (cfg.out_laguerre_bin[0] != '\0') {
-        rc = em_io_write_laguerre_weights_bin(&basis, &sol,
-                                              cfg.out_laguerre_bin);
-        if (rc != EM_OK) {
-            fprintf(stderr, "Error: failed to write '%s'\n",
-                    cfg.out_laguerre_bin);
-        } else if (cfg.mod_cfg.verbose) {
-            printf("[em-mod] wrote binary Laguerre weights -> %s\n",
-                   cfg.out_laguerre_bin);
+        if (cfg.out_laguerre_bin[0] != '\0') {
+            rc = em_io_write_laguerre_weights_bin(&basis, &sol,
+                                                  cfg.out_laguerre_bin);
+            if (rc != EM_OK) {
+                fprintf(stderr, "Error: failed to write '%s'\n",
+                        cfg.out_laguerre_bin);
+            } else if (cfg.mod_cfg.verbose) {
+                printf("[em-mod] wrote binary Laguerre weights -> %s\n",
+                       cfg.out_laguerre_bin);
+            }
         }
-    }
-    if (cfg.out_time_csv[0] != '\0' && cfg.out_n_times > 0) {
-        rc = em_io_write_time_weights_csv(&sol, cfg.out_t_start, cfg.out_t_end,
-                                          cfg.out_n_times, cfg.out_time_csv);
-        if (rc != EM_OK) {
-            fprintf(stderr, "Error: failed to write '%s'\n", cfg.out_time_csv);
-        } else if (cfg.mod_cfg.verbose) {
-            printf("[em-mod] wrote time-domain weights -> %s\n",
-                   cfg.out_time_csv);
+        if (cfg.out_time_csv[0] != '\0' && cfg.out_n_times > 0) {
+            rc = em_io_write_time_weights_csv(&sol, cfg.out_t_start, cfg.out_t_end,
+                                              cfg.out_n_times, cfg.out_time_csv);
+            if (rc != EM_OK) {
+                fprintf(stderr, "Error: failed to write '%s'\n", cfg.out_time_csv);
+            } else if (cfg.mod_cfg.verbose) {
+                printf("[em-mod] wrote time-domain weights -> %s\n",
+                       cfg.out_time_csv);
+            }
         }
     }
 
@@ -422,4 +430,17 @@ int main(int argc, char **argv) {
     em_basis_free(&basis);
     em_geom_free(&geom);
     return (rc == EM_OK) ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    int mpi_rank = 0;
+#ifdef EM_ENABLE_MPI
+    MPI_Init(&argc, &argv);
+    MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
+#endif
+    int exit_code = run_app(argc, argv, mpi_rank);
+#ifdef EM_ENABLE_MPI
+    MPI_Finalize();
+#endif
+    return exit_code;
 }

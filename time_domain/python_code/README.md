@@ -41,7 +41,7 @@ EM_USE_FLOAT=1 PYTHONPATH=python_code python3 -m unittest discover -s python_cod
 
 ## Running Tests & CLI
 
-Run from the repository root:
+Run from `time_domain/`:
 
 ```bash
 # Standalone swappable linear algebra package tests (double & float32)

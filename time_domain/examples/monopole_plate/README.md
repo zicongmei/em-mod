@@ -8,7 +8,7 @@
 - `wire_port.cfg`: Solver configuration (`source = wire_voltage`, `port_pos = (0, 0, 0)`, Gaussian `t0 = 10 ns`, `sigma = 1.5 ns`, `max_degree = 80`).
 - `monopole_weights_laguerre.csv` / `monopole_weights_time.csv`: Reference Laguerre and time-domain basis weights.
 
-## Usage (from repository root)
+## Usage (from `time_domain/`)
 
 ```bash
 # Estimate matrix size & memory

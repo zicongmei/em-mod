@@ -53,6 +53,11 @@ int em_march_cuda_eval_degree(
     em_real_t *out_Wz[3],
     em_real_t *out_S[3]);
 
+void em_march_cuda_set_obs_partition(
+    em_march_cuda_t *ctx,
+    size_t obs_offset,
+    size_t obs_stride);
+
 void em_march_cuda_destroy(em_march_cuda_t *ctx);
 
 #endif /* EM_ENABLE_CUDA */
