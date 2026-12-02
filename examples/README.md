@@ -7,7 +7,7 @@ Each example lives in its own subdirectory and is shared across all three solver
 | [`examples/plate/`](plate/README.md) | 0.6 m × 0.6 m PEC square plate | 25 verts, 32 tris (`N = 40` RWG) | `examples/plate/planewave.cfg` | `plate_weights_laguerre.csv`, `plate_weights_time.csv` |
 | [`examples/monopole_plate/`](monopole_plate/README.md) | 0.5 m monopole ($a = 2\text{ mm}$) on 1.0 m × 1.0 m PEC plate | 33 verts, 32 tris, 8 wires (`N = 48`: 40 RWG, 7 WIRE, 1 JUNCTION) | `examples/monopole_plate/wire_port.cfg` | `monopole_weights_laguerre.csv`, `monopole_weights_time.csv` |
 | [`examples/boeing_737/`](boeing_737/README.md) | Full-scale Boeing 737 PEC airframe (37.75 m × 35.73 m × 11.87 m, $\lambda/10$ @ 30 MHz) | 2,381 verts, 4,558 tris (`N = 6,760` RWG) | `examples/boeing_737/planewave.cfg` | *(run on multi-core CPU or CUDA GPU)* |
-| [`examples/airbus_a380/`](airbus_a380/README.md) | Full-scale Airbus A380 PEC airframe (72.39 m × 78.82 m × 21.79 m, $\lambda/10$ @ 15 MHz) | 3,163 verts, 5,965 tris (`N = 8,786` RWG) | `examples/airbus_a380/planewave.cfg` | *(run on multi-core CPU or CUDA GPU)* |
+| [`examples/airbus_a380/`](airbus_a380/README.md) | Full-scale Airbus A380 PEC airframe (72.39 m × 78.82 m × 21.79 m, $\lambda/10$ @ 30 MHz) | 9,865 verts, 19,244 tris (`N = 28,642` RWG) | `examples/airbus_a380/planewave.cfg` | *(run on high-memory CPU or CUDA GPU)* |
 
 ### External Model Sources
 

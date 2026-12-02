@@ -69,3 +69,16 @@ EM_USE_FLOAT=1 PYTHONPATH=python_code python3 -m unittest discover -s python_cod
 PYTHONPATH=python_code python3 -m unittest discover -s python_code/tests -v
 PYTHONPATH=python_code python3 -m td_efie_mod examples/plate/planewave.cfg
 ```
+
+---
+
+## Performance Benchmark — Boeing 737 (30 MHz)
+
+Measured on [`examples/boeing_737/planewave.cfg`](examples/boeing_737/planewave.cfg) (`4,558` triangles, **`N = 6,760` RWG unknowns**, `I = 80` Laguerre degrees, IEEE-754 `double` / FP64, 3-tier `16/7/3` quadrature, `solver = cuda`, including CSV output of Laguerre weights and 201 time samples):
+
+| Solver | Hardware | `assemble_Z` | `factorize` | `omega` | `march` | **Total Wall** | Peak / Avg GPU Util | Peak VRAM | Peak Host RAM |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **C11** (`c_code`) | NVIDIA Tesla T4 (`n1-standard-4`, 4 vCPUs) | 9.36 s | 1.24 s | 1.40 s | 142.59 s | **2m 35.8s** (`155.8 s`) | 100% / 91.0% | 1,463 MiB | 1,354 MiB |
+| **C++17** (`cpp_code`) | NVIDIA Tesla T4 (`n1-standard-4`, 4 vCPUs) | 15.24 s | 2.00 s | 4.94 s | 139.96 s | **2m 43.5s** (`163.5 s`) | 100% / 85.4% | 1,455 MiB | 1,711 MiB |
+| **Python 3** (`python_code`, CuPy) | NVIDIA Tesla T4 (`n1-standard-4`, 4 vCPUs) | 13.02 s | 1.53 s | 1.86 s | 144.85 s | **2m 48.1s** (`168.1 s`) | 100% / 88.6% | 2,265 MiB | 3,065 MiB |
+| **C11** (`c_code`) | NVIDIA L4 (`g2-standard-4`, 4 vCPUs) | 9.79 s | 0.75 s | 1.37 s | 77.79 s | **1m 30.9s** (`90.9 s`) | 100% / 85.1% | 1,552 MiB | 1,375 MiB |
