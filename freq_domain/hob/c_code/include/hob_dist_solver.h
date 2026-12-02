@@ -41,7 +41,17 @@ int hob_dist_solve(hob_dist_ctx_t *ctx,
                    const em_cplx_t *h_V_all,
                    em_cplx_t *h_I_out);
 
+/* Return device pointer to local 2D block-cyclic Z tile (lld * loc_n). */
+em_cplx_t *hob_dist_device_z(hob_dist_ctx_t *ctx);
+
+/* Factorize and solve directly from ctx->d_Z (already filled on GPU). */
+int hob_dist_solve_device(hob_dist_ctx_t *ctx,
+                          const em_cplx_t *h_V_all,
+                          em_cplx_t *h_I_out);
+
 int hob_dist_barrier(void);
+
+int hob_dist_allreduce_min_int(int local_val, int *global_min);
 
 const char *hob_dist_backend_name(const hob_dist_ctx_t *ctx);
 
@@ -65,6 +75,9 @@ int hob_dist_ooc_create(size_t N, size_t max_slab_cols, size_t nb, int verbose,
 int hob_dist_ooc_upload_slab(hob_dist_ooc_ctx_t *ctx,
                              const em_cplx_t *h_slab_loc,
                              size_t loc_cols);
+
+/* Return device pointer to local active OOC slab buffer (N * max_loc_cols). */
+em_cplx_t *hob_dist_ooc_device_slab(hob_dist_ooc_ctx_t *ctx);
 
 int hob_dist_ooc_apply_pivots(hob_dist_ooc_ctx_t *ctx,
                               size_t loc_cols,

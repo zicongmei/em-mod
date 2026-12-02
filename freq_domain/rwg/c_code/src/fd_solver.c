@@ -1,4 +1,5 @@
 #include "fd_solver.h"
+#include "fd_assemble_cuda.h"
 #include "fd_dist_solver.h"
 #include "quadrature.h"
 #include "singularity.h"
@@ -347,6 +348,33 @@ static void junc_eval_ray_t2(vec3_t ra, vec3_t fa, em_real_t da, vec3_t vj,
 
 /* ---------------- Complex Matrix Scatter Target ---------------- */
 
+#ifdef EM_ENABLE_CUDA
+typedef struct {
+    fd_asm_triplet_t *buf;
+    size_t len;
+    size_t cap;
+    int err;
+} fd_trip_vec_t;
+
+static inline void fd_trip_push(fd_trip_vec_t *v, size_t idx, em_cplx_t dz) {
+    if (v->err) return;
+    if (v->len == v->cap) {
+        size_t ncap = (v->cap == 0) ? 4096u : (v->cap * 2u);
+        fd_asm_triplet_t *nbuf =
+            (fd_asm_triplet_t *)realloc(v->buf, ncap * sizeof(*nbuf));
+        if (!nbuf) {
+            v->err = 1;
+            return;
+        }
+        v->buf = nbuf;
+        v->cap = ncap;
+    }
+    v->buf[v->len].idx = idx;
+    v->buf[v->len].val = dz;
+    v->len++;
+}
+#endif
+
 typedef struct {
     em_cplx_t *Z;
     size_t N;
@@ -361,6 +389,10 @@ typedef struct {
     size_t loc_n;
     em_cplx_t c_a;
     em_cplx_t c_b;
+#ifdef EM_ENABLE_CUDA
+    fd_trip_vec_t *thr_trips;
+    int n_thr_trips;
+#endif
 } fd_mat_target_t;
 
 static inline void fd_target_add(const fd_mat_target_t *t, size_t m, size_t n,
@@ -378,6 +410,17 @@ static inline void fd_target_add(const fd_mat_target_t *t, size_t m, size_t n,
         size_t lc = (bc / t->npcol) * t->nb + (n % t->nb);
         idx = lc * t->lld + lr;
     }
+#ifdef EM_ENABLE_CUDA
+    if (t->thr_trips) {
+        int tid = 0;
+#ifdef _OPENMP
+        tid = omp_get_thread_num();
+#endif
+        if (tid < 0 || tid >= t->n_thr_trips) tid = 0;
+        fd_trip_push(&t->thr_trips[tid], idx, dz);
+        return;
+    }
+#endif
     #pragma omp atomic
     t->Z[idx].re += dz.re;
     #pragma omp atomic
@@ -405,26 +448,188 @@ static inline void fd_scatter_pair_both(const fd_mat_target_t *t, size_t m,
 
 /* ---------------- Assemble Z(omega) & V(omega) ---------------- */
 
+#ifdef EM_ENABLE_CUDA
+static int fd_assemble_tris_gpu(const em_geom_t *g, const em_basis_set_t *b,
+                                em_real_t k_wave, const fd_mat_target_t *tgt,
+                                fd_asm_cuda_t *gpu_asm, em_cplx_t *d_Z_ext) {
+    size_t N = tgt->N;
+    size_t nt = g->num_tris;
+    size_t lld_eff = tgt->distributed ? tgt->lld : tgt->N;
+    size_t loc_n_eff = tgt->distributed ? tgt->loc_n : tgt->N;
+    if (lld_eff == 0 || loc_n_eff == 0) return EM_OK;
+
+    int32_t *row_map = (int32_t *)malloc(N * sizeof(int32_t));
+    int32_t *col_map = (int32_t *)malloc(N * sizeof(int32_t));
+    uint32_t *r_list = (uint32_t *)malloc(nt * sizeof(uint32_t));
+    uint32_t *c_list = (uint32_t *)malloc(nt * sizeof(uint32_t));
+    if (!row_map || !col_map || !r_list || !c_list) {
+        free(row_map); free(col_map); free(r_list); free(c_list);
+        return EM_ERR_ALLOC;
+    }
+
+    if (!tgt->distributed) {
+        for (size_t i = 0; i < N; ++i) {
+            row_map[i] = (int32_t)i;
+            col_map[i] = (int32_t)i;
+        }
+    } else {
+        for (size_t m = 0; m < N; ++m) {
+            size_t br = m / tgt->mb;
+            row_map[m] = ((br % tgt->nprow) == tgt->myrow)
+                             ? (int32_t)((br / tgt->nprow) * tgt->mb + (m % tgt->mb))
+                             : -1;
+        }
+        for (size_t n = 0; n < N; ++n) {
+            size_t bc = n / tgt->nb;
+            col_map[n] = ((bc % tgt->npcol) == tgt->mycol)
+                             ? (int32_t)((bc / tgt->npcol) * tgt->nb + (n % tgt->nb))
+                             : -1;
+        }
+    }
+
+    size_t n_r = 0;
+    for (size_t p = 0; p < nt; ++p) {
+        const em_tri_inc_t *inc = &b->tri_inc[p];
+        for (int im = 0; im < inc->count; ++im) {
+            if (row_map[inc->basis_idx[im]] >= 0) {
+                r_list[n_r++] = (uint32_t)p;
+                break;
+            }
+        }
+    }
+
+    int rc = EM_OK;
+    if (d_Z_ext != NULL) {
+        size_t n_c = 0;
+        for (size_t q = 0; q < nt; ++q) {
+            const em_tri_inc_t *inc = &b->tri_inc[q];
+            for (int in = 0; in < inc->count; ++in) {
+                if (col_map[inc->basis_idx[in]] >= 0) {
+                    c_list[n_c++] = (uint32_t)q;
+                    break;
+                }
+            }
+        }
+        rc = fd_asm_cuda_assemble_tris(
+            gpu_asm, k_wave, tgt->c_a, tgt->c_b, lld_eff, loc_n_eff,
+            row_map, col_map, r_list, n_r, c_list, n_c, 0, d_Z_ext, NULL);
+    } else {
+        size_t free_vram = fd_asm_cuda_free_vram();
+        size_t bytes_per_col = lld_eff * sizeof(em_cplx_t);
+        size_t avail = (size_t)(0.55 * (double)free_vram);
+        size_t strip_cols = (bytes_per_col > 0) ? (avail / bytes_per_col) : 0;
+        if (strip_cols > loc_n_eff) strip_cols = loc_n_eff;
+
+        if (strip_cols == 0) {
+            free(row_map); free(col_map); free(r_list); free(c_list);
+            return EM_ERR_ALLOC;
+        }
+
+        if (!tgt->distributed && strip_cols == loc_n_eff) {
+            rc = fd_asm_cuda_assemble_tris(
+                gpu_asm, k_wave, tgt->c_a, tgt->c_b, lld_eff, loc_n_eff,
+                row_map, col_map, r_list, n_r, r_list, n_r, 1, NULL, tgt->Z);
+        } else {
+            int32_t *strip_col_map = (int32_t *)malloc(N * sizeof(int32_t));
+            if (!strip_col_map) {
+                rc = EM_ERR_ALLOC;
+            } else {
+                for (size_t sc0 = 0; sc0 < loc_n_eff && rc == EM_OK; sc0 += strip_cols) {
+                    size_t sc_w = (sc0 + strip_cols <= loc_n_eff)
+                                      ? strip_cols
+                                      : (loc_n_eff - sc0);
+                    size_t sc1 = sc0 + sc_w;
+                    for (size_t n = 0; n < N; ++n) {
+                        int32_t lc = col_map[n];
+                        strip_col_map[n] = (lc >= 0 && (size_t)lc >= sc0 && (size_t)lc < sc1)
+                                               ? (int32_t)((size_t)lc - sc0)
+                                               : -1;
+                    }
+                    size_t n_c = 0;
+                    for (size_t q = 0; q < nt; ++q) {
+                        const em_tri_inc_t *inc = &b->tri_inc[q];
+                        for (int in = 0; in < inc->count; ++in) {
+                            if (strip_col_map[inc->basis_idx[in]] >= 0) {
+                                c_list[n_c++] = (uint32_t)q;
+                                break;
+                            }
+                        }
+                    }
+                    rc = fd_asm_cuda_assemble_tris(
+                        gpu_asm, k_wave, tgt->c_a, tgt->c_b, lld_eff, sc_w,
+                        row_map, strip_col_map, r_list, n_r, c_list, n_c, 0,
+                        NULL, tgt->Z + sc0 * lld_eff);
+                }
+                free(strip_col_map);
+            }
+        }
+    }
+
+    free(row_map);
+    free(col_map);
+    free(r_list);
+    free(c_list);
+    return rc;
+}
+#endif
+
 static int assemble_fd_system(
     const em_geom_t *g, const em_basis_set_t *b, const fd_source_t *src,
     const fd_config_t *cfg, double freq_hz,
     const fd_tri_tier_t tri_tiers[3], const fd_seg_tier_t seg_tiers[2],
     const fd_junc_ring_t *jrings, const uint8_t *tri_r_act,
-    const uint8_t *tri_c_act, const fd_mat_target_t *tgt, em_cplx_t *V_out) {
+    const uint8_t *tri_c_act, const fd_mat_target_t *tgt_in, em_cplx_t *V_out,
+    void *gpu_asm_v, em_cplx_t *d_Z_ext, int *out_z_on_device) {
+    if (out_z_on_device) *out_z_on_device = 0;
     size_t N = b->num_total;
     size_t loc_elems =
-        tgt->distributed ? (tgt->lld * tgt->loc_n) : (tgt->N * tgt->N);
-    if (loc_elems > 0) {
-        memset(tgt->Z, 0, loc_elems * sizeof(em_cplx_t));
-    }
+        tgt_in->distributed ? (tgt_in->lld * tgt_in->loc_n) : (tgt_in->N * tgt_in->N);
     memset(V_out, 0, N * sizeof(em_cplx_t));
 
     em_real_t omega = EM_R(2.0) * EM_PI * (em_real_t)freq_hz;
     em_real_t k = omega / EM_C0;
     em_real_t inv_4pi = EM_R(1.0) / (EM_R(4.0) * EM_PI);
 
-    /* 1. Triangle-Triangle (RWG-RWG) */
-    if (g->num_tris > 0 && b->num_rwg > 0) {
+    fd_mat_target_t tgt_local = *tgt_in;
+    const fd_mat_target_t *tgt = &tgt_local;
+
+    int gpu_tris_done = 0;
+#ifdef EM_ENABLE_CUDA
+    fd_asm_cuda_t *gpu_asm = (fd_asm_cuda_t *)gpu_asm_v;
+    fd_trip_vec_t *thr_trips = NULL;
+    int n_thr_trips = 0;
+    if (gpu_asm && g->num_tris > 0 && b->num_rwg > 0) {
+        int grc = fd_assemble_tris_gpu(g, b, k, tgt, gpu_asm, d_Z_ext);
+        if (grc == EM_OK) {
+            gpu_tris_done = 1;
+            if (d_Z_ext != NULL) {
+                if (out_z_on_device) *out_z_on_device = 1;
+                if (g->num_segs > 0 || b->num_junc > 0) {
+                    n_thr_trips = 1;
+#ifdef _OPENMP
+                    n_thr_trips = omp_get_max_threads();
+                    if (n_thr_trips < 1) n_thr_trips = 1;
+#endif
+                    thr_trips = (fd_trip_vec_t *)calloc((size_t)n_thr_trips,
+                                                        sizeof(*thr_trips));
+                    if (!thr_trips) return EM_ERR_ALLOC;
+                    tgt_local.thr_trips = thr_trips;
+                    tgt_local.n_thr_trips = n_thr_trips;
+                }
+            }
+        }
+    }
+#else
+    (void)gpu_asm_v;
+    (void)d_Z_ext;
+#endif
+
+    if (!gpu_tris_done && loc_elems > 0) {
+        memset(tgt->Z, 0, loc_elems * sizeof(em_cplx_t));
+    }
+
+    /* 1. Triangle-Triangle (RWG-RWG) CPU path */
+    if (!gpu_tris_done && g->num_tris > 0 && b->num_rwg > 0) {
         #pragma omp parallel for schedule(dynamic, 4)
         for (size_t p = 0; p < g->num_tris; ++p) {
             const em_tri_inc_t *inc_p = &b->tri_inc[p];
@@ -1235,6 +1440,25 @@ static int assemble_fd_system(
         em_line_quad_free(&jgl);
     }
 
+#ifdef EM_ENABLE_CUDA
+    if (thr_trips) {
+        int trc = EM_OK;
+        for (int t = 0; t < n_thr_trips && trc == EM_OK; ++t) {
+            if (thr_trips[t].err) trc = EM_ERR_ALLOC;
+        }
+        for (int t = 0; t < n_thr_trips && trc == EM_OK; ++t) {
+            if (thr_trips[t].len > 0) {
+                trc = fd_asm_cuda_add_triplets(gpu_asm, d_Z_ext,
+                                               thr_trips[t].buf,
+                                               thr_trips[t].len);
+            }
+        }
+        for (int t = 0; t < n_thr_trips; ++t) free(thr_trips[t].buf);
+        free(thr_trips);
+        if (trc != EM_OK) return trc;
+    }
+#endif
+
     /* 5. Assemble excitation RHS V(omega) */
     em_cplx_t spec = fd_source_spectrum(src, freq_hz);
     if (src->type == FD_SRC_WIRE_VOLTAGE) {
@@ -1547,6 +1771,45 @@ int fd_mom_solve_sweep(const em_geom_t *g, const em_basis_set_t *b,
     double t_asm_total = 0.0;
     double t_slv_total = 0.0;
 
+    void *gpu_asm_v = NULL;
+#ifdef EM_ENABLE_CUDA
+    fd_asm_cuda_t *gpu_asm = NULL;
+    if (rc == EM_OK && g->num_tris > 0 && b->num_rwg > 0 &&
+        (cfg.backend == FD_BACKEND_AUTO || cfg.backend == FD_BACKEND_CUDA)) {
+        fd_asm_tri_tier_desc_t tdesc[3];
+        for (int t = 0; t < 3; ++t) {
+            tdesc[t].n_pts = tri_tiers[t].n_pts;
+            tdesc[t].pos = tri_tiers[t].pos;
+            tdesc[t].aw = tri_tiers[t].aw;
+        }
+        if (fd_asm_cuda_create(g, b, tdesc, cfg.near_ratio, cfg.mid_ratio,
+                               &gpu_asm) != EM_OK) {
+            gpu_asm = NULL;
+        }
+#ifdef EM_ENABLE_MPI
+        if (use_dist) {
+            int local_ok = (gpu_asm != NULL) ? 1 : 0;
+            int all_ok = 0;
+            if (fd_dist_allreduce_min_int(local_ok, &all_ok) != EM_OK || !all_ok) {
+                fd_asm_cuda_destroy(gpu_asm);
+                gpu_asm = NULL;
+            }
+        }
+#endif
+        gpu_asm_v = (void *)gpu_asm;
+        if (gpu_asm && use_dist && Z_buf) {
+            free(Z_buf);
+            Z_buf = NULL;
+            tgt.Z = NULL;
+        }
+        if (gpu_asm && cfg.verbose && mpi_rank == 0) {
+            printf("[em-fd] GPU RWG matrix filling enabled (direct_vram=%s)\n",
+                   use_dist ? "yes" : "strip");
+            fflush(stdout);
+        }
+    }
+#endif
+
     for (size_t fi = 0; fi < nf && rc == EM_OK; ++fi) {
         double f = freqs_copy[fi];
         if (!(f > 0.0)) {
@@ -1561,8 +1824,16 @@ int fd_mom_solve_sweep(const em_geom_t *g, const em_basis_set_t *b,
         if (use_dist) fd_dist_barrier();
 #endif
         double ta0 = fd_wall_time();
+        em_cplx_t *d_z_ext = NULL;
+#ifdef EM_ENABLE_MPI
+        if (use_dist && gpu_asm_v != NULL) {
+            d_z_ext = fd_dist_device_z(dist_ctx);
+        }
+#endif
+        int z_on_device = 0;
         rc = assemble_fd_system(g, b, src, &cfg, f, tri_tiers, seg_tiers,
-                                jrings, tri_r_act, tri_c_act, &tgt, V_buf);
+                                jrings, tri_r_act, tri_c_act, &tgt, V_buf,
+                                gpu_asm_v, d_z_ext, &z_on_device);
 #ifdef EM_ENABLE_MPI
         if (use_dist) fd_dist_barrier();
 #endif
@@ -1578,8 +1849,14 @@ int fd_mom_solve_sweep(const em_geom_t *g, const em_basis_set_t *b,
         } else {
 #ifdef EM_ENABLE_MPI
             used_backend = fd_dist_backend_name(dist_ctx);
-            rc = fd_dist_solve(dist_ctx, Z_buf, V_buf, I_fi);
+            if (z_on_device) {
+                rc = fd_dist_solve_device(dist_ctx, V_buf, I_fi);
+            } else {
+                rc = fd_dist_solve(dist_ctx, Z_buf, V_buf, I_fi);
+            }
             fd_dist_barrier();
+#else
+            (void)z_on_device;
 #endif
         }
         double dt_slv = fd_wall_time() - ts0;
@@ -1601,6 +1878,9 @@ int fd_mom_solve_sweep(const em_geom_t *g, const em_basis_set_t *b,
 
     double t_total = fd_wall_time() - t_start_all;
 
+#ifdef EM_ENABLE_CUDA
+    fd_asm_cuda_destroy(gpu_asm);
+#endif
     for (int k = 0; k < 3; ++k) free_tri_tier(&tri_tiers[k]);
     for (int k = 0; k < 2; ++k) free_seg_tier(&seg_tiers[k]);
     free_junc_rings(jrings, b->num_junc);

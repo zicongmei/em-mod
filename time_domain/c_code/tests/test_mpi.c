@@ -24,9 +24,14 @@ static double rel_l2_diff(const em_real_t *a, const em_real_t *b, size_t n) {
 static int run_case(const char *name, const char *msh_path, int is_wire_port,
                     int max_deg, int rank, int nranks) {
     em_geom_t geom;
-    int rc = em_geom_load(msh_path, EM_R(0.002), EM_R(1e-9), &geom);
+    int rc;
+    if (msh_path) {
+        rc = em_geom_load(msh_path, EM_R(0.002), EM_R(1e-9), &geom);
+    } else {
+        rc = em_geom_make_plate(EM_R(2.0), EM_R(2.0), 8, 8, EM_R(0.0), &geom);
+    }
     if (rc != EM_OK) {
-        if (rank == 0) fprintf(stderr, "[FAIL] %s: load mesh failed\n", name);
+        if (rank == 0) fprintf(stderr, "[FAIL] %s: load/build mesh failed\n", name);
         return 1;
     }
 
@@ -155,6 +160,8 @@ int main(int argc, char **argv) {
     int fail = 0;
     fail |= run_case("PEC plate (RWG, plane wave)",
                      "examples/plate/plate.msh", 0, 20, rank, nranks);
+    fail |= run_case("8x8 PEC plate (RWG, near+mid+far tiers)",
+                     NULL, 0, 12, rank, nranks);
     fail |= run_case("Monopole-on-plate (RWG+Wire+Junc, voltage port)",
                      "examples/monopole_plate/monopole_plate.msh", 1, 20,
                      rank, nranks);

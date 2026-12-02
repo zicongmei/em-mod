@@ -49,6 +49,16 @@ int fd_dist_solve(fd_dist_ctx_t *ctx,
                   const em_cplx_t *h_V_all,
                   em_cplx_t *h_I_out);
 
+/* Return device pointer to local 2D block-cyclic Z tile (lld * loc_n). */
+em_cplx_t *fd_dist_device_z(fd_dist_ctx_t *ctx);
+
+/* Factorize and solve directly from ctx->d_Z (already filled on GPU). */
+int fd_dist_solve_device(fd_dist_ctx_t *ctx,
+                         const em_cplx_t *h_V_all,
+                         em_cplx_t *h_I_out);
+
+int fd_dist_allreduce_min_int(int local_val, int *global_min);
+
 int fd_dist_barrier(void);
 
 const char *fd_dist_backend_name(const fd_dist_ctx_t *ctx);

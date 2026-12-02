@@ -102,6 +102,9 @@ CORE_SRCS := \
 	src/hob_io.c
 
 CORE_OBJS := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(CORE_SRCS))
+ifeq ($(USE_CUDA),1)
+  CORE_OBJS += $(BUILD_DIR)/hob_assemble_cuda.o
+endif
 ifeq ($(USE_MPI),1)
   CORE_OBJS += $(BUILD_DIR)/hob_dist_solver_cusolvermp.o
 endif
@@ -115,6 +118,9 @@ $(BUILD_DIR):
 
 $(BUILD_DIR)/%.o: src/%.c $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/hob_assemble_cuda.o: src/hob_assemble_cuda.cu $(HEADERS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/hob_dist_solver_cusolvermp.o: src/hob_dist_solver_cusolvermp.cu $(HEADERS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@

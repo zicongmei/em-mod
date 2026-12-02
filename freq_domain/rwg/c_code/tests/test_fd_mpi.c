@@ -26,8 +26,11 @@ static int verify_mesh(const char *label, const char *mesh_path,
                        int is_wire_port, const double *freqs, size_t nf,
                        int rank, int nranks) {
     em_geom_t g;
-    if (em_geom_load(mesh_path, EM_R(1e-3), EM_R(1e-9), &g) != EM_OK) {
-        if (rank == 0) fprintf(stderr, "FAIL: cannot load %s\n", mesh_path);
+    int grc = mesh_path
+                  ? em_geom_load(mesh_path, EM_R(1e-3), EM_R(1e-9), &g)
+                  : em_geom_make_plate(EM_R(2.0), EM_R(2.0), 8, 8, EM_R(0.0), &g);
+    if (grc != EM_OK) {
+        if (rank == 0) fprintf(stderr, "FAIL: cannot load/build %s\n", label);
         return 1;
     }
     em_basis_set_t b;
@@ -133,6 +136,8 @@ int main(int argc, char **argv) {
     int fail = 0;
     fail |= verify_mesh("PEC plate (RWG, plane wave)", plate_msh, 0, f_plate, 3,
                         rank, nranks);
+    fail |= verify_mesh("8x8 PEC plate (RWG, near+mid+far tiers)", NULL, 0,
+                        f_plate, 2, rank, nranks);
     fail |= verify_mesh("Monopole-on-plate (RWG+Wire+Junc, wire port)",
                         mono_msh, 1, f_mono, 3, rank, nranks);
 

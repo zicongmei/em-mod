@@ -56,6 +56,10 @@ int em_dist_allreduce_sum(em_real_t *buf, size_t count);
 
 int em_dist_allreduce_max_int(int local_val, int *global_max);
 
+int em_dist_allreduce_min_int(int local_val, int *global_min);
+
+int em_dist_select_device(void);
+
 int em_dist_barrier(void);
 
 const char *em_dist_backend_name(const em_dist_ctx_t *ctx);
@@ -76,6 +80,9 @@ int em_dist_ooc_create(size_t N, size_t max_slab_cols, size_t nb, int verbose,
 int em_dist_ooc_upload_slab(em_dist_ooc_ctx_t *ctx,
                             const em_real_t *h_slab_loc,
                             size_t loc_cols);
+
+/* Return device pointer to local active OOC slab buffer (N * max_loc_cols). */
+em_real_t *em_dist_ooc_device_slab(em_dist_ooc_ctx_t *ctx);
 
 int em_dist_ooc_apply_pivots(em_dist_ooc_ctx_t *ctx,
                              size_t loc_cols,

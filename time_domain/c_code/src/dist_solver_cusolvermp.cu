@@ -738,6 +738,36 @@ int em_dist_allreduce_max_int(int local_val, int *global_max) {
                : EM_ERR_SOLVER;
 }
 
+int em_dist_allreduce_min_int(int local_val, int *global_min) {
+    if (!global_min) return EM_ERR_INVALID_ARG;
+    return (MPI_Allreduce(&local_val, global_min, 1, MPI_INT, MPI_MIN,
+                          MPI_COMM_WORLD) == MPI_SUCCESS)
+               ? EM_OK
+               : EM_ERR_SOLVER;
+}
+
+int em_dist_select_device(void) {
+    int inited = 0;
+    MPI_Initialized(&inited);
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        return EM_ERR_SOLVER;
+    }
+    int local_rank = 0;
+    if (inited) {
+        int world_rank = 0;
+        MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
+        MPI_Comm local_comm = MPI_COMM_NULL;
+        MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, world_rank,
+                            MPI_INFO_NULL, &local_comm);
+        MPI_Comm_rank(local_comm, &local_rank);
+        MPI_Comm_free(&local_comm);
+    }
+    return (cudaSetDevice(local_rank % dev_count) == cudaSuccess)
+               ? EM_OK
+               : EM_ERR_SOLVER;
+}
+
 int em_dist_barrier(void) {
     return (MPI_Barrier(MPI_COMM_WORLD) == MPI_SUCCESS) ? EM_OK : EM_ERR_SOLVER;
 }
@@ -961,6 +991,10 @@ int em_dist_ooc_create(size_t N, size_t max_slab_cols, size_t nb, int verbose,
 
     *out_ctx = ctx;
     return EM_OK;
+}
+
+em_real_t *em_dist_ooc_device_slab(em_dist_ooc_ctx_t *ctx) {
+    return ctx ? ctx->d_slab : NULL;
 }
 
 int em_dist_ooc_upload_slab(em_dist_ooc_ctx_t *ctx,

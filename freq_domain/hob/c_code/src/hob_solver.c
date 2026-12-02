@@ -3,6 +3,7 @@
 #endif
 
 #include "hob_solver.h"
+#include "hob_assemble_cuda.h"
 #include "hob_dist_solver.h"
 #include "hob_quad.h"
 
@@ -244,6 +245,33 @@ static int build_tier_table(const hob_geom_t *g, const hob_basis_set_t *b,
 
 /* ---------------- Complex Matrix Scatter Target ---------------- */
 
+#ifdef EM_ENABLE_CUDA
+typedef struct {
+    hob_cuda_triplet_t *buf;
+    size_t len;
+    size_t cap;
+    int err;
+} hob_trip_vec_t;
+
+static inline void hob_trip_push(hob_trip_vec_t *v, size_t idx, em_cplx_t dz) {
+    if (v->err) return;
+    if (v->len == v->cap) {
+        size_t ncap = (v->cap == 0) ? 4096u : (v->cap * 2u);
+        hob_cuda_triplet_t *nbuf =
+            (hob_cuda_triplet_t *)realloc(v->buf, ncap * sizeof(*nbuf));
+        if (!nbuf) {
+            v->err = 1;
+            return;
+        }
+        v->buf = nbuf;
+        v->cap = ncap;
+    }
+    v->buf[v->len].idx = idx;
+    v->buf[v->len].val = dz;
+    v->len++;
+}
+#endif
+
 typedef struct {
     em_cplx_t *Z;
     size_t N;
@@ -261,6 +289,10 @@ typedef struct {
     size_t loc_n;
     em_cplx_t c_a; /* +j * omega * mu0 */
     em_cplx_t c_b; /* -j / (omega * eps0) */
+#ifdef EM_ENABLE_CUDA
+    hob_trip_vec_t *thr_trips; /* per-OpenMP-thread triplet capture when assembling directly on GPU */
+    int n_thr_trips;
+#endif
 } hob_mat_target_t;
 
 static inline void hob_target_add(const hob_mat_target_t *t, size_t m, size_t n,
@@ -288,6 +320,17 @@ static inline void hob_target_add(const hob_mat_target_t *t, size_t m, size_t n,
         size_t lc = (bc / t->npcol) * t->nb + (n % t->nb);
         idx = lc * t->lld + lr;
     }
+#ifdef EM_ENABLE_CUDA
+    if (t->thr_trips) {
+        int tid = 0;
+#ifdef _OPENMP
+        tid = omp_get_thread_num();
+#endif
+        if (tid < 0 || tid >= t->n_thr_trips) tid = 0;
+        hob_trip_push(&t->thr_trips[tid], idx, dz);
+        return;
+    }
+#endif
     #pragma omp atomic
     t->Z[idx].re += dz.re;
     #pragma omp atomic
@@ -730,6 +773,545 @@ static int assemble_hob_system(
     return HOB_OK;
 }
 
+#ifdef EM_ENABLE_CUDA
+static void hob_build_index_maps(const hob_mat_target_t *tgt,
+                                 int32_t *row_map, int32_t *col_map) {
+    size_t N = tgt->N;
+    if (tgt->ooc_mode) {
+        for (size_t m = 0; m < N; ++m) row_map[m] = (int32_t)m;
+        for (size_t n = 0; n < N; ++n) {
+            if (n < tgt->col0 || n >= tgt->col1) {
+                col_map[n] = -1;
+            } else {
+                size_t sn = n - tgt->col0;
+                if (!tgt->distributed) {
+                    col_map[n] = (int32_t)sn;
+                } else {
+                    size_t bc = sn / tgt->nb;
+                    if ((bc % tgt->npcol) != tgt->mycol) {
+                        col_map[n] = -1;
+                    } else {
+                        col_map[n] =
+                            (int32_t)((bc / tgt->npcol) * tgt->nb + (sn % tgt->nb));
+                    }
+                }
+            }
+        }
+    } else if (!tgt->distributed) {
+        for (size_t i = 0; i < N; ++i) {
+            row_map[i] = (int32_t)i;
+            col_map[i] = (int32_t)i;
+        }
+    } else {
+        for (size_t m = 0; m < N; ++m) {
+            size_t br = m / tgt->mb;
+            if ((br % tgt->nprow) != tgt->myrow) {
+                row_map[m] = -1;
+            } else {
+                row_map[m] =
+                    (int32_t)((br / tgt->nprow) * tgt->mb + (m % tgt->mb));
+            }
+        }
+        for (size_t n = 0; n < N; ++n) {
+            size_t bc = n / tgt->nb;
+            if ((bc % tgt->npcol) != tgt->mycol) {
+                col_map[n] = -1;
+            } else {
+                col_map[n] =
+                    (int32_t)((bc / tgt->npcol) * tgt->nb + (n % tgt->nb));
+            }
+        }
+    }
+}
+
+static int hob_assemble_cpu_residual(
+    const hob_geom_t *g, const hob_basis_set_t *b, const hob_config_t *cfg,
+    em_real_t k, em_real_t inv_4pi,
+    const hob_tier_table_t tiers[3],
+    const hob_gl1d_t *gl_self_obs, const hob_gl1d_t *gl_self_duf,
+    const uint8_t *quad_r_act, const uint8_t *quad_c_act,
+    const int tier_gpu_ok[2],
+    const hob_mat_target_t *tgt) {
+    size_t nq = g->num_quads;
+    int use_filter = (quad_r_act != NULL && quad_c_act != NULL);
+
+    int max_K = 0;
+    for (size_t q = 0; q < nq; ++q) {
+        if (b->patch_dofs[q].num_local > max_K) max_K = b->patch_dofs[q].num_local;
+    }
+    int max_M = tiers[0].m_pts;
+    if (!tier_gpu_ok[0] && tiers[1].m_pts > max_M) max_M = tiers[1].m_pts;
+    if (!tier_gpu_ok[1] && tiers[2].m_pts > max_M) max_M = tiers[2].m_pts;
+
+    /* 1. Self-patch diagonal blocks via exact 4-subtriangle Duffy quadrature */
+    #pragma omp parallel for schedule(dynamic, 4)
+    for (size_t p = 0; p < nq; ++p) {
+        if (use_filter && (!quad_r_act[p] || !quad_c_act[p])) continue;
+        integrate_self_patch(g, b, p, k, inv_4pi, gl_self_obs, gl_self_duf, tgt);
+    }
+
+    /* 2. Touching pairs (tier 0) + any tier not resident on GPU */
+    int alloc_err = 0;
+    int need_full_scan = (!tier_gpu_ok[0] || !tier_gpu_ok[1]);
+    #pragma omp parallel
+    {
+        em_real_t *G_re = (em_real_t *)malloc((size_t)max_M * (size_t)max_M * sizeof(em_real_t));
+        em_real_t *G_im = (em_real_t *)malloc((size_t)max_M * (size_t)max_M * sizeof(em_real_t));
+        em_real_t *T_re = (em_real_t *)malloc((size_t)max_K * (size_t)max_M * sizeof(em_real_t));
+        em_real_t *T_im = (em_real_t *)malloc((size_t)max_K * (size_t)max_M * sizeof(em_real_t));
+        em_real_t *A_re = (em_real_t *)malloc((size_t)max_K * (size_t)max_K * sizeof(em_real_t));
+        em_real_t *A_im = (em_real_t *)malloc((size_t)max_K * (size_t)max_K * sizeof(em_real_t));
+        em_real_t *B_re = (em_real_t *)malloc((size_t)max_K * (size_t)max_K * sizeof(em_real_t));
+        em_real_t *B_im = (em_real_t *)malloc((size_t)max_K * (size_t)max_K * sizeof(em_real_t));
+        if (!G_re || !G_im || !T_re || !T_im || !A_re || !A_im || !B_re || !B_im) {
+            #pragma omp atomic write
+            alloc_err = 1;
+        }
+
+        #pragma omp for schedule(dynamic, 4)
+        for (size_t p = 0; p < nq; ++p) {
+            if (alloc_err) continue;
+            const hob_patch_dof_t *dp = &b->patch_dofs[p];
+            int KP = dp->num_local;
+            if (KP == 0) continue;
+            if (use_filter && !quad_r_act[p] && !quad_c_act[p]) continue;
+
+            if (!need_full_scan) {
+                /* Fast O(Q) path: iterate ONLY over CSR touching neighbors q > p */
+                size_t t0 = b->touch_row_ptr[p];
+                size_t t1 = b->touch_row_ptr[p + 1];
+                const hob_tier_table_t *tt = &tiers[0];
+                int M = tt->m_pts;
+                const vec3_t *pos_p = tt->pos + p * (size_t)M;
+                size_t off_p = tt->dof_off[p];
+
+                for (size_t ti = t0; ti < t1; ++ti) {
+                    size_t q = (size_t)b->touch_col_idx[ti];
+                    if (q <= p) continue;
+                    const hob_patch_dof_t *dq = &b->patch_dofs[q];
+                    int KQ = dq->num_local;
+                    if (KQ == 0) continue;
+                    if (use_filter) {
+                        int want_pq = (quad_r_act[p] && quad_c_act[q]);
+                        int want_qp = (quad_r_act[q] && quad_c_act[p]);
+                        if (!want_pq && !want_qp) continue;
+                    }
+
+                    const vec3_t *pos_q = tt->pos + q * (size_t)M;
+                    for (int a = 0; a < M; ++a) {
+                        vec3_t ra = pos_p[a];
+                        em_real_t *gr_row = G_re + (size_t)a * (size_t)M;
+                        em_real_t *gi_row = G_im + (size_t)a * (size_t)M;
+                        for (int bp = 0; bp < M; ++bp) {
+                            em_real_t R = vec3_dist(ra, pos_q[bp]);
+                            em_real_t kr = k * R;
+                            em_real_t invR = inv_4pi / R;
+                            gr_row[bp] = invR * EM_COS(kr);
+                            gi_row[bp] = -invR * EM_SIN(kr);
+                        }
+                    }
+
+                    size_t blk_sz = (size_t)KP * (size_t)KQ;
+                    memset(A_re, 0, blk_sz * sizeof(em_real_t));
+                    memset(A_im, 0, blk_sz * sizeof(em_real_t));
+                    memset(B_re, 0, blk_sz * sizeof(em_real_t));
+                    memset(B_im, 0, blk_sz * sizeof(em_real_t));
+
+                    size_t off_q = tt->dof_off[q];
+                    accumulate_factored(KP, KQ, M, tt->Fx + off_p, tt->Fx + off_q,
+                                        G_re, G_im, T_re, T_im, A_re, A_im);
+                    accumulate_factored(KP, KQ, M, tt->Fy + off_p, tt->Fy + off_q,
+                                        G_re, G_im, T_re, T_im, A_re, A_im);
+                    accumulate_factored(KP, KQ, M, tt->Fz + off_p, tt->Fz + off_q,
+                                        G_re, G_im, T_re, T_im, A_re, A_im);
+                    accumulate_factored(KP, KQ, M, tt->Div + off_p, tt->Div + off_q,
+                                        G_re, G_im, T_re, T_im, B_re, B_im);
+
+                    for (int im = 0; im < KP; ++im) {
+                        size_t gm = (size_t)dp->modes[im].global_idx;
+                        for (int in = 0; in < KQ; ++in) {
+                            size_t gn = (size_t)dq->modes[in].global_idx;
+                            size_t kidx = (size_t)im * (size_t)KQ + (size_t)in;
+                            em_cplx_t da = cplx_make(A_re[kidx], A_im[kidx]);
+                            em_cplx_t db = cplx_make(B_re[kidx], B_im[kidx]);
+                            em_cplx_t dz = cplx_add(cplx_mul(tgt->c_a, da),
+                                                    cplx_mul(tgt->c_b, db));
+                            hob_scatter_pair_both(tgt, gm, gn, dz);
+                        }
+                    }
+                }
+            } else {
+                vec3_t cp = g->quads[p].centroid;
+                em_real_t hp = g->quads[p].h_max;
+                for (size_t q = p + 1; q < nq; ++q) {
+                    const hob_patch_dof_t *dq = &b->patch_dofs[q];
+                    int KQ = dq->num_local;
+                    if (KQ == 0) continue;
+                    if (use_filter) {
+                        int want_pq = (quad_r_act[p] && quad_c_act[q]);
+                        int want_qp = (quad_r_act[q] && quad_c_act[p]);
+                        if (!want_pq && !want_qp) continue;
+                    }
+                    int tier = 2;
+                    if (hob_quads_touch(b, p, q)) {
+                        tier = 0;
+                    } else {
+                        em_real_t dist = vec3_dist(cp, g->quads[q].centroid);
+                        em_real_t h = (hp > g->quads[q].h_max) ? hp : g->quads[q].h_max;
+                        if (dist < cfg->near_ratio * h) tier = 1;
+                    }
+                    if (tier == 1 && tier_gpu_ok[0]) continue;
+                    if (tier == 2 && tier_gpu_ok[1]) continue;
+
+                    const hob_tier_table_t *tt = &tiers[tier];
+                    int M = tt->m_pts;
+                    const vec3_t *pos_p = tt->pos + p * (size_t)M;
+                    const vec3_t *pos_q = tt->pos + q * (size_t)M;
+                    for (int a = 0; a < M; ++a) {
+                        vec3_t ra = pos_p[a];
+                        em_real_t *gr_row = G_re + (size_t)a * (size_t)M;
+                        em_real_t *gi_row = G_im + (size_t)a * (size_t)M;
+                        for (int bp = 0; bp < M; ++bp) {
+                            em_real_t R = vec3_dist(ra, pos_q[bp]);
+                            em_real_t kr = k * R;
+                            em_real_t invR = inv_4pi / R;
+                            gr_row[bp] = invR * EM_COS(kr);
+                            gi_row[bp] = -invR * EM_SIN(kr);
+                        }
+                    }
+
+                    size_t blk_sz = (size_t)KP * (size_t)KQ;
+                    memset(A_re, 0, blk_sz * sizeof(em_real_t));
+                    memset(A_im, 0, blk_sz * sizeof(em_real_t));
+                    memset(B_re, 0, blk_sz * sizeof(em_real_t));
+                    memset(B_im, 0, blk_sz * sizeof(em_real_t));
+
+                    size_t off_p = tt->dof_off[p];
+                    size_t off_q = tt->dof_off[q];
+                    accumulate_factored(KP, KQ, M, tt->Fx + off_p, tt->Fx + off_q,
+                                        G_re, G_im, T_re, T_im, A_re, A_im);
+                    accumulate_factored(KP, KQ, M, tt->Fy + off_p, tt->Fy + off_q,
+                                        G_re, G_im, T_re, T_im, A_re, A_im);
+                    accumulate_factored(KP, KQ, M, tt->Fz + off_p, tt->Fz + off_q,
+                                        G_re, G_im, T_re, T_im, A_re, A_im);
+                    accumulate_factored(KP, KQ, M, tt->Div + off_p, tt->Div + off_q,
+                                        G_re, G_im, T_re, T_im, B_re, B_im);
+
+                    for (int im = 0; im < KP; ++im) {
+                        size_t gm = (size_t)dp->modes[im].global_idx;
+                        for (int in = 0; in < KQ; ++in) {
+                            size_t gn = (size_t)dq->modes[in].global_idx;
+                            size_t kidx = (size_t)im * (size_t)KQ + (size_t)in;
+                            em_cplx_t da = cplx_make(A_re[kidx], A_im[kidx]);
+                            em_cplx_t db = cplx_make(B_re[kidx], B_im[kidx]);
+                            em_cplx_t dz = cplx_add(cplx_mul(tgt->c_a, da),
+                                                    cplx_mul(tgt->c_b, db));
+                            hob_scatter_pair_both(tgt, gm, gn, dz);
+                        }
+                    }
+                }
+            }
+        }
+
+        free(G_re); free(G_im); free(T_re); free(T_im);
+        free(A_re); free(A_im); free(B_re); free(B_im);
+    }
+
+    return alloc_err ? HOB_ERR_ALLOC : HOB_OK;
+}
+
+static int hob_stream_gpu_pairs(
+    const hob_geom_t *g, const hob_basis_set_t *b, const hob_config_t *cfg,
+    const uint8_t *quad_r_act, const uint8_t *quad_c_act,
+    hob_cuda_asm_t *gpu_asm, const int tier_gpu_ok[2]) {
+    const size_t nq = g->num_quads;
+    const int use_filter = (quad_r_act != NULL && quad_c_act != NULL);
+    const size_t batch_cap = 262144u;
+    const em_real_t nr2 = cfg->near_ratio * cfg->near_ratio;
+
+    uint32_t *bp[2] = {NULL, NULL};
+    uint32_t *bq[2] = {NULL, NULL};
+    size_t bcnt[2] = {0, 0};
+
+    for (int t = 0; t < 2; ++t) {
+        if (!tier_gpu_ok[t]) continue;
+        bp[t] = (uint32_t *)malloc(batch_cap * sizeof(uint32_t));
+        bq[t] = (uint32_t *)malloc(batch_cap * sizeof(uint32_t));
+        if (!bp[t] || !bq[t]) {
+            free(bp[0]); free(bq[0]); free(bp[1]); free(bq[1]);
+            return HOB_ERR_ALLOC;
+        }
+    }
+
+    int rc = HOB_OK;
+    for (size_t p = 0; p < nq && rc == HOB_OK; ++p) {
+        if (b->patch_dofs[p].num_local == 0) continue;
+        if (use_filter && !quad_r_act[p] && !quad_c_act[p]) continue;
+
+        const vec3_t cp = g->quads[p].centroid;
+        const em_real_t hp = g->quads[p].h_max;
+        const int rp = use_filter ? (int)quad_r_act[p] : 1;
+        const int cp_act = use_filter ? (int)quad_c_act[p] : 1;
+        const size_t t0 = b->touch_row_ptr[p];
+        const size_t t1 = b->touch_row_ptr[p + 1];
+        size_t ti = t0;
+        while (ti < t1 && (size_t)b->touch_col_idx[ti] <= p) ++ti;
+
+        for (size_t q = p + 1; q < nq; ++q) {
+            /* Advance sorted CSR touching cursor in O(1) amortized */
+            int is_touch = 0;
+            if (ti < t1 && (size_t)b->touch_col_idx[ti] == q) {
+                is_touch = 1;
+                ++ti;
+            }
+            if (is_touch) continue;
+            if (b->patch_dofs[q].num_local == 0) continue;
+            if (use_filter) {
+                int want_pq = (rp && quad_c_act[q]);
+                int want_qp = (quad_r_act[q] && cp_act);
+                if (!want_pq && !want_qp) continue;
+            }
+
+            em_real_t dx = cp.x - g->quads[q].centroid.x;
+            em_real_t dy = cp.y - g->quads[q].centroid.y;
+            em_real_t dz = cp.z - g->quads[q].centroid.z;
+            em_real_t d2 = dx * dx + dy * dy + dz * dz;
+            em_real_t h = (hp > g->quads[q].h_max) ? hp : g->quads[q].h_max;
+            int gt = (d2 < nr2 * h * h) ? 0 : 1; /* 0 = near (tier 1), 1 = far (tier 2) */
+            if (!tier_gpu_ok[gt]) continue;
+
+            bp[gt][bcnt[gt]] = (uint32_t)p;
+            bq[gt][bcnt[gt]] = (uint32_t)q;
+            bcnt[gt]++;
+            if (bcnt[gt] == batch_cap) {
+                rc = hob_cuda_asm_add_pairs(gpu_asm, gt, bp[gt], bq[gt], bcnt[gt]);
+                bcnt[gt] = 0;
+                if (rc != HOB_OK) break;
+            }
+        }
+    }
+
+    for (int t = 0; t < 2 && rc == HOB_OK; ++t) {
+        if (bcnt[t] > 0) {
+            rc = hob_cuda_asm_add_pairs(gpu_asm, t, bp[t], bq[t], bcnt[t]);
+        }
+    }
+
+    free(bp[0]); free(bq[0]); free(bp[1]); free(bq[1]);
+    return rc;
+}
+
+/*
+ * GPU-accelerated HOB matrix assembly for both In-Core and Out-of-Core.
+ *
+ * If d_Z_ext != NULL (MPI direct-to-VRAM in-core or OOC): fills d_Z_ext
+ * directly on GPU without allocating or transferring a host matrix buffer.
+ *
+ * If d_Z_ext == NULL (single-GPU in-core or OOC): fills tgt->Z on GPU in one
+ * pass (or automatically in column strips if tgt->Z exceeds free VRAM).
+ */
+static int assemble_hob_system_gpu(
+    const hob_geom_t *g, const hob_basis_set_t *b, const hob_source_t *src,
+    const hob_config_t *cfg, double freq_hz,
+    const hob_tier_table_t tiers[3],
+    const hob_gl1d_t *gl_self_obs, const hob_gl1d_t *gl_self_duf,
+    const uint8_t *quad_r_act, const uint8_t *quad_c_act,
+    const hob_mat_target_t *tgt, em_cplx_t *V_out,
+    hob_cuda_asm_t *gpu_asm, const int tier_gpu_ok[2],
+    em_cplx_t *d_Z_ext) {
+    size_t N = b->num_total;
+    size_t nq = g->num_quads;
+    size_t lld_eff = (tgt->ooc_mode || tgt->distributed) ? tgt->lld : tgt->N;
+    size_t loc_n_eff = (tgt->ooc_mode || tgt->distributed) ? tgt->loc_n : tgt->N;
+    size_t loc_elems = lld_eff * loc_n_eff;
+
+    em_real_t omega = EM_R(2.0) * EM_PI * (em_real_t)freq_hz;
+    em_real_t k = omega / EM_C0;
+    em_real_t inv_4pi = EM_R(1.0) / (EM_R(4.0) * EM_PI);
+
+    int rc = HOB_OK;
+
+    if (loc_elems > 0) {
+        int32_t *row_map = (int32_t *)malloc(N * sizeof(int32_t));
+        int32_t *col_map = (int32_t *)malloc(N * sizeof(int32_t));
+        if (!row_map || !col_map) {
+            free(row_map);
+            free(col_map);
+            return HOB_ERR_ALLOC;
+        }
+        hob_build_index_maps(tgt, row_map, col_map);
+
+        if (d_Z_ext != NULL) {
+            /* Direct-to-VRAM path (MPI In-Core d_Z or MPI OOC d_slab) */
+            rc = hob_cuda_asm_begin(gpu_asm, d_Z_ext, lld_eff, loc_n_eff,
+                                    row_map, col_map, k, tgt->c_a, tgt->c_b);
+            if (rc == HOB_OK) {
+                rc = hob_stream_gpu_pairs(g, b, cfg, quad_r_act, quad_c_act,
+                                          gpu_asm, tier_gpu_ok);
+            }
+
+            /* Overlap CPU self-patch Duffy + touching pairs while GPU kernels execute */
+            int n_thr = 1;
+#ifdef _OPENMP
+            n_thr = omp_get_max_threads();
+            if (n_thr < 1) n_thr = 1;
+#endif
+            hob_trip_vec_t *thr_trips =
+                (hob_trip_vec_t *)calloc((size_t)n_thr, sizeof(*thr_trips));
+            if (!thr_trips) {
+                rc = HOB_ERR_ALLOC;
+            } else if (rc == HOB_OK) {
+                hob_mat_target_t cpu_tgt = *tgt;
+                cpu_tgt.thr_trips = thr_trips;
+                cpu_tgt.n_thr_trips = n_thr;
+                rc = hob_assemble_cpu_residual(g, b, cfg, k, inv_4pi, tiers,
+                                               gl_self_obs, gl_self_duf,
+                                               quad_r_act, quad_c_act,
+                                               tier_gpu_ok, &cpu_tgt);
+                for (int t = 0; t < n_thr && rc == HOB_OK; ++t) {
+                    if (thr_trips[t].err) rc = HOB_ERR_ALLOC;
+                }
+                for (int t = 0; t < n_thr && rc == HOB_OK; ++t) {
+                    if (thr_trips[t].len > 0) {
+                        rc = hob_cuda_asm_add_triplets(gpu_asm, thr_trips[t].buf,
+                                                       thr_trips[t].len);
+                    }
+                }
+            }
+            if (thr_trips) {
+                for (int t = 0; t < n_thr; ++t) free(thr_trips[t].buf);
+                free(thr_trips);
+            }
+
+            if (rc == HOB_OK) {
+                rc = hob_cuda_asm_finish(gpu_asm, NULL, lld_eff, loc_n_eff);
+            }
+        } else {
+            /* Single-GPU host-target path (auto column-strip chunking for VRAM safety) */
+            size_t free_vram = hob_cuda_asm_free_vram();
+            size_t bytes_per_col = lld_eff * sizeof(em_cplx_t);
+            size_t avail = (size_t)(0.55 * (double)free_vram);
+            size_t strip_cols = (bytes_per_col > 0) ? (avail / bytes_per_col) : 0;
+            if (strip_cols > loc_n_eff) strip_cols = loc_n_eff;
+
+            if (strip_cols == 0) {
+                /* VRAM cannot fit even 1 column: fall back transparently to CPU */
+                free(row_map);
+                free(col_map);
+                return assemble_hob_system(g, b, src, cfg, freq_hz, tiers,
+                                           gl_self_obs, gl_self_duf,
+                                           quad_r_act, quad_c_act, tgt, V_out);
+            }
+
+            int32_t *strip_col_map = (int32_t *)malloc(N * sizeof(int32_t));
+            uint8_t *strip_c_act = (uint8_t *)malloc(nq * sizeof(uint8_t));
+            uint8_t *strip_r_own = NULL;
+            const uint8_t *strip_r_ptr = quad_r_act;
+            if (!strip_r_ptr) {
+                strip_r_own = (uint8_t *)malloc(nq * sizeof(uint8_t));
+                if (strip_r_own) memset(strip_r_own, 1, nq * sizeof(uint8_t));
+                strip_r_ptr = strip_r_own;
+            }
+            if (!strip_col_map || !strip_c_act || (!quad_r_act && !strip_r_own)) {
+                free(strip_col_map);
+                free(strip_c_act);
+                free(strip_r_own);
+                free(row_map);
+                free(col_map);
+                return HOB_ERR_ALLOC;
+            }
+
+            for (size_t sc0 = 0; sc0 < loc_n_eff && rc == HOB_OK; sc0 += strip_cols) {
+                size_t sc_w = (sc0 + strip_cols <= loc_n_eff)
+                                  ? strip_cols
+                                  : (loc_n_eff - sc0);
+                size_t sc1 = sc0 + sc_w;
+                for (size_t n = 0; n < N; ++n) {
+                    int32_t lc = col_map[n];
+                    if (lc >= 0 && (size_t)lc >= sc0 && (size_t)lc < sc1) {
+                        strip_col_map[n] = (int32_t)((size_t)lc - sc0);
+                    } else {
+                        strip_col_map[n] = -1;
+                    }
+                }
+                for (size_t q = 0; q < nq; ++q) {
+                    uint8_t act = 0u;
+                    const hob_patch_dof_t *pd = &b->patch_dofs[q];
+                    for (int m = 0; m < pd->num_local; ++m) {
+                        if (strip_col_map[pd->modes[m].global_idx] >= 0) {
+                            act = 1u;
+                            break;
+                        }
+                    }
+                    strip_c_act[q] = act;
+                }
+
+                rc = hob_cuda_asm_begin(gpu_asm, NULL, lld_eff, sc_w,
+                                        row_map, strip_col_map, k,
+                                        tgt->c_a, tgt->c_b);
+                if (rc == HOB_OK) {
+                    rc = hob_stream_gpu_pairs(g, b, cfg, strip_r_ptr, strip_c_act,
+                                              gpu_asm, tier_gpu_ok);
+                }
+                if (rc == HOB_OK) {
+                    rc = hob_cuda_asm_finish(gpu_asm, tgt->Z + sc0 * lld_eff,
+                                             lld_eff, sc_w);
+                }
+            }
+
+            free(strip_col_map);
+            free(strip_c_act);
+            free(strip_r_own);
+
+            /* Add CPU self-patch Duffy + touching contributions directly into tgt->Z */
+            if (rc == HOB_OK) {
+                rc = hob_assemble_cpu_residual(g, b, cfg, k, inv_4pi, tiers,
+                                               gl_self_obs, gl_self_duf,
+                                               quad_r_act, quad_c_act,
+                                               tier_gpu_ok, tgt);
+            }
+        }
+
+        free(row_map);
+        free(col_map);
+        if (rc != HOB_OK) return rc;
+    }
+
+    if (!V_out) return HOB_OK;
+
+    memset(V_out, 0, N * sizeof(em_cplx_t));
+    em_cplx_t spec = hob_source_spectrum(src, freq_hz);
+    const hob_tier_table_t *vt = &tiers[1];
+    int Mv = vt->m_pts;
+    #pragma omp parallel for schedule(static)
+    for (size_t q = 0; q < nq; ++q) {
+        const hob_patch_dof_t *dq = &b->patch_dofs[q];
+        int KQ = dq->num_local;
+        if (KQ == 0) continue;
+        const vec3_t *pos_q = vt->pos + q * (size_t)Mv;
+        size_t off_q = vt->dof_off[q];
+
+        for (int a = 0; a < Mv; ++a) {
+            em_real_t ph = k * vec3_dot(vec3_sub(pos_q[a], src->r_ref), src->k_hat);
+            em_cplx_t ef = cplx_mul(spec, cplx_exp_mi(ph));
+            for (int m = 0; m < KQ; ++m) {
+                size_t idx = off_q + (size_t)m * (size_t)Mv + (size_t)a;
+                em_real_t dot = vt->Fx[idx] * src->E0.x +
+                                vt->Fy[idx] * src->E0.y +
+                                vt->Fz[idx] * src->E0.z;
+                size_t gm = (size_t)dq->modes[m].global_idx;
+                #pragma omp atomic
+                V_out[gm].re += ef.re * dot;
+                #pragma omp atomic
+                V_out[gm].im += ef.im * dot;
+            }
+        }
+    }
+
+    return HOB_OK;
+}
+#endif /* EM_ENABLE_CUDA */
+
 /* ---------------- Single-Node Complex LU Solvers ---------------- */
 
 static int cpu_cplx_lu_solve(size_t n, em_cplx_t *A, em_cplx_t *b) {
@@ -1139,6 +1721,7 @@ static int solve_freq_out_of_core(
     size_t nb, size_t max_slab_cols, size_t num_slabs,
     int use_dist, int mpi_rank, int mpi_size,
     void *dist_ooc_ctx_v,
+    void *gpu_asm_v, const int tier_gpu_ok[2],
     em_cplx_t *h_slab, em_cplx_t *h_panel,
     uint8_t *quad_r_act, uint8_t *quad_c_act,
     em_cplx_t *V_buf, em_cplx_t *I_out,
@@ -1154,6 +1737,12 @@ static int solve_freq_out_of_core(
     if (use_dist) rc = hob_dist_ooc_sync_rc(ooc_ctx, rc);
 #else
     (void)dist_ooc_ctx_v;
+#endif
+#ifdef EM_ENABLE_CUDA
+    hob_cuda_asm_t *gpu_asm = (hob_cuda_asm_t *)gpu_asm_v;
+#else
+    (void)gpu_asm_v;
+    (void)tier_gpu_ok;
 #endif
     if (rc != HOB_OK) return rc;
 
@@ -1231,9 +1820,28 @@ static int solve_freq_out_of_core(
         if (use_dist) hob_dist_barrier();
 #endif
         double ta0 = hob_wall_time();
-        rc = assemble_hob_system(g, b, src, cfg, freq_hz, tiers, gl_self_obs,
-                                 gl_self_duf, quad_r_act, quad_c_act, &tgt,
-                                 (k == 0) ? V_buf : NULL);
+        int slab_on_device = 0;
+#ifdef EM_ENABLE_CUDA
+        if (gpu_asm) {
+            em_cplx_t *d_slab_ext = NULL;
+#ifdef EM_ENABLE_MPI
+            if (use_dist) {
+                d_slab_ext = hob_dist_ooc_device_slab(ooc_ctx);
+                slab_on_device = 1;
+            }
+#endif
+            rc = assemble_hob_system_gpu(g, b, src, cfg, freq_hz, tiers,
+                                         gl_self_obs, gl_self_duf,
+                                         quad_r_act, quad_c_act, &tgt,
+                                         (k == 0) ? V_buf : NULL,
+                                         gpu_asm, tier_gpu_ok, d_slab_ext);
+        } else
+#endif
+        {
+            rc = assemble_hob_system(g, b, src, cfg, freq_hz, tiers, gl_self_obs,
+                                     gl_self_duf, quad_r_act, quad_c_act, &tgt,
+                                     (k == 0) ? V_buf : NULL);
+        }
 #ifdef EM_ENABLE_MPI
         if (use_dist) {
             rc = hob_dist_ooc_sync_rc(ooc_ctx, rc);
@@ -1248,11 +1856,13 @@ static int solve_freq_out_of_core(
         double tio_slab = 0.0;
 
 #ifdef EM_ENABLE_MPI
-        if (use_dist) {
+        if (use_dist && !slab_on_device) {
             rc = hob_dist_ooc_upload_slab(ooc_ctx, h_slab, loc_k);
             rc = hob_dist_ooc_sync_rc(ooc_ctx, rc);
             if (rc != HOB_OK) break;
         }
+#else
+        (void)slab_on_device;
 #endif
 
         /* Left-looking updates from previously factored slabs j = 0 .. k-1 */
@@ -1721,6 +2331,89 @@ int hob_mom_solve_sweep(const hob_geom_t *g, const hob_basis_set_t *b,
     double t_slv_total = 0.0;
     double t_io_total = 0.0;
 
+    void *gpu_asm_v = NULL;
+    int tier_gpu_ok[2] = {0, 0};
+#ifdef EM_ENABLE_CUDA
+    hob_cuda_asm_t *gpu_asm = NULL;
+    if (rc == HOB_OK &&
+        (cfg.backend == HOB_BACKEND_AUTO || cfg.backend == HOB_BACKEND_CUDA)) {
+        size_t nq = g->num_quads;
+        uint32_t *q_dof_off = (uint32_t *)malloc((nq + 1) * sizeof(uint32_t));
+        size_t tot_modes = 0;
+        int max_K = 0;
+        for (size_t q = 0; q < nq; ++q) {
+            if (q_dof_off) q_dof_off[q] = (uint32_t)tot_modes;
+            int kl = b->patch_dofs[q].num_local;
+            if (kl > max_K) max_K = kl;
+            tot_modes += (size_t)kl;
+        }
+        if (q_dof_off) q_dof_off[nq] = (uint32_t)tot_modes;
+        int32_t *q_gidx =
+            (int32_t *)malloc((tot_modes > 0 ? tot_modes : 1) * sizeof(int32_t));
+        if (q_dof_off && q_gidx && max_K > 0) {
+            size_t pos = 0;
+            for (size_t q = 0; q < nq; ++q) {
+                const hob_patch_dof_t *pd = &b->patch_dofs[q];
+                for (int m = 0; m < pd->num_local; ++m) {
+                    q_gidx[pos++] = (int32_t)pd->modes[m].global_idx;
+                }
+            }
+            hob_cuda_tier_desc_t ctiers[2];
+            for (int t = 0; t < 2; ++t) {
+                const hob_tier_table_t *src_t = &tiers[t + 1];
+                ctiers[t].m_pts = src_t->m_pts;
+                ctiers[t].pos = src_t->pos;
+                ctiers[t].dof_off = src_t->dof_off;
+                ctiers[t].Fx = src_t->Fx;
+                ctiers[t].Fy = src_t->Fy;
+                ctiers[t].Fz = src_t->Fz;
+                ctiers[t].Div = src_t->Div;
+            }
+            int grc = hob_cuda_asm_create(N, nq, max_K, q_dof_off, q_gidx,
+                                          ctiers, tier_gpu_ok, &gpu_asm);
+            int local_ok = (grc == HOB_OK && gpu_asm != NULL) ? 1 : 0;
+#ifdef EM_ENABLE_MPI
+            if (use_dist) {
+                int all_ok = 0;
+                if (hob_dist_allreduce_min_int(local_ok, &all_ok) != HOB_OK) {
+                    all_ok = 0;
+                }
+                int t0_min = 0, t1_min = 0;
+                if (all_ok) {
+                    hob_dist_allreduce_min_int(tier_gpu_ok[0], &t0_min);
+                    hob_dist_allreduce_min_int(tier_gpu_ok[1], &t1_min);
+                    tier_gpu_ok[0] = t0_min;
+                    tier_gpu_ok[1] = t1_min;
+                }
+                if (!all_ok || (!tier_gpu_ok[0] && !tier_gpu_ok[1])) {
+                    hob_cuda_asm_destroy(gpu_asm);
+                    gpu_asm = NULL;
+                    tier_gpu_ok[0] = tier_gpu_ok[1] = 0;
+                }
+            }
+#else
+            (void)local_ok;
+#endif
+        }
+        free(q_dof_off);
+        free(q_gidx);
+        gpu_asm_v = (void *)gpu_asm;
+        if (gpu_asm && use_dist && !use_ooc && Z_buf) {
+            /* Direct-to-VRAM MPI in-core assembly needs no host Z_buf copy */
+            free(Z_buf);
+            Z_buf = NULL;
+            tgt.Z = NULL;
+        }
+        if (gpu_asm && cfg.verbose && mpi_rank == 0) {
+            printf("[em-hob] GPU matrix filling enabled (near=%s, far=%s, direct_vram=%s)\n",
+                   tier_gpu_ok[0] ? "GPU" : "CPU",
+                   tier_gpu_ok[1] ? "GPU" : "CPU",
+                   use_dist ? "yes" : "strip");
+            fflush(stdout);
+        }
+    }
+#endif
+
     for (size_t fi = 0; fi < nf && rc == HOB_OK; ++fi) {
         double f = freqs_copy[fi];
         if (!(f > 0.0)) {
@@ -1735,6 +2428,7 @@ int hob_mom_solve_sweep(const hob_geom_t *g, const hob_basis_set_t *b,
                 g, b, src, &cfg, fi, f, tiers, &gl_self_o, &gl_self_d,
                 ooc_nb, ooc_slab_cols, ooc_num_slabs,
                 use_dist, mpi_rank, mpi_size, (void *)dist_ooc_ctx,
+                gpu_asm_v, tier_gpu_ok,
                 Z_buf, h_panel_buf, quad_r_act, quad_c_act,
                 V_buf, I_fi, &used_backend, &dt_asm, &dt_slv, &dt_io);
             t_asm_total += dt_asm;
@@ -1750,9 +2444,28 @@ int hob_mom_solve_sweep(const hob_geom_t *g, const hob_basis_set_t *b,
             if (use_dist) hob_dist_barrier();
 #endif
             double ta0 = hob_wall_time();
-            rc = assemble_hob_system(g, b, src, &cfg, f, tiers, &gl_self_o,
-                                     &gl_self_d, quad_r_act, quad_c_act, &tgt,
-                                     V_buf);
+            int z_on_device = 0;
+#ifdef EM_ENABLE_CUDA
+            if (gpu_asm) {
+                em_cplx_t *d_z_ext = NULL;
+#ifdef EM_ENABLE_MPI
+                if (use_dist) {
+                    d_z_ext = hob_dist_device_z(dist_ctx);
+                    z_on_device = 1;
+                }
+#endif
+                rc = assemble_hob_system_gpu(g, b, src, &cfg, f, tiers,
+                                             &gl_self_o, &gl_self_d,
+                                             quad_r_act, quad_c_act, &tgt,
+                                             V_buf, gpu_asm, tier_gpu_ok,
+                                             d_z_ext);
+            } else
+#endif
+            {
+                rc = assemble_hob_system(g, b, src, &cfg, f, tiers, &gl_self_o,
+                                         &gl_self_d, quad_r_act, quad_c_act, &tgt,
+                                         V_buf);
+            }
 #ifdef EM_ENABLE_MPI
             if (use_dist) hob_dist_barrier();
 #endif
@@ -1766,8 +2479,14 @@ int hob_mom_solve_sweep(const hob_geom_t *g, const hob_basis_set_t *b,
                 rc = local_cplx_solve(cfg.backend, N, Z_buf, I_fi, &used_backend);
             } else {
 #ifdef EM_ENABLE_MPI
-                rc = hob_dist_solve(dist_ctx, Z_buf, V_buf, I_fi);
+                if (z_on_device) {
+                    rc = hob_dist_solve_device(dist_ctx, V_buf, I_fi);
+                } else {
+                    rc = hob_dist_solve(dist_ctx, Z_buf, V_buf, I_fi);
+                }
                 used_backend = hob_dist_backend_name(dist_ctx);
+#else
+                (void)z_on_device;
 #endif
             }
             dt_slv = hob_wall_time() - ts0;
@@ -1796,6 +2515,9 @@ int hob_mom_solve_sweep(const hob_geom_t *g, const hob_basis_set_t *b,
 
     double t_wall = hob_wall_time() - t_start_all;
 
+#ifdef EM_ENABLE_CUDA
+    hob_cuda_asm_destroy(gpu_asm);
+#endif
     free(Z_buf);
     free(h_panel_buf);
     free(quad_r_act);

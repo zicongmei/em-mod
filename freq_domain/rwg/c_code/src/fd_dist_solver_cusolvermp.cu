@@ -321,22 +321,17 @@ int fd_dist_create(const fd_dist_layout_t *layout, int verbose,
     return EM_OK;
 }
 
-int fd_dist_solve(fd_dist_ctx_t *ctx,
-                  const em_cplx_t *h_Z_loc,
-                  const em_cplx_t *h_V_all,
-                  em_cplx_t *h_I_out) {
-    if (!ctx || !h_Z_loc || !h_V_all || !h_I_out) return EM_ERR_INVALID_ARG;
+em_cplx_t *fd_dist_device_z(fd_dist_ctx_t *ctx) {
+    return ctx ? ctx->d_Z : NULL;
+}
+
+int fd_dist_solve_device(fd_dist_ctx_t *ctx,
+                         const em_cplx_t *h_V_all,
+                         em_cplx_t *h_I_out) {
+    if (!ctx || !h_V_all || !h_I_out) return EM_ERR_INVALID_ARG;
 
     size_t lm = ctx->lay.loc_m;
     size_t N = ctx->lay.N;
-    size_t loc_elems = ctx->lay.lld * ctx->lay.loc_n;
-
-    if (loc_elems > 0) {
-        if (cudaMemcpyAsync(ctx->d_Z, h_Z_loc, loc_elems * sizeof(em_cplx_t),
-                            cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
-            return EM_ERR_SOLVER;
-        }
-    }
 
     if (ctx->lay.mycol == 0 && lm > 0) {
         for (size_t lr = 0; lr < lm; ++lr) {
@@ -406,6 +401,30 @@ int fd_dist_solve(fd_dist_ctx_t *ctx,
     }
 
     return EM_OK;
+}
+
+int fd_dist_solve(fd_dist_ctx_t *ctx,
+                  const em_cplx_t *h_Z_loc,
+                  const em_cplx_t *h_V_all,
+                  em_cplx_t *h_I_out) {
+    if (!ctx || !h_Z_loc || !h_V_all || !h_I_out) return EM_ERR_INVALID_ARG;
+
+    size_t loc_elems = ctx->lay.lld * ctx->lay.loc_n;
+    if (loc_elems > 0) {
+        if (cudaMemcpyAsync(ctx->d_Z, h_Z_loc, loc_elems * sizeof(em_cplx_t),
+                            cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
+            return EM_ERR_SOLVER;
+        }
+    }
+    return fd_dist_solve_device(ctx, h_V_all, h_I_out);
+}
+
+int fd_dist_allreduce_min_int(int local_val, int *global_min) {
+    if (!global_min) return EM_ERR_INVALID_ARG;
+    return (MPI_Allreduce(&local_val, global_min, 1, MPI_INT, MPI_MIN,
+                          MPI_COMM_WORLD) == MPI_SUCCESS)
+               ? EM_OK
+               : EM_ERR_SOLVER;
 }
 
 int fd_dist_barrier(void) {

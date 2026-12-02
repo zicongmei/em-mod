@@ -96,7 +96,7 @@ CORE_SRCS := \
 
 CORE_OBJS := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(CORE_SRCS))
 ifeq ($(USE_CUDA),1)
-  CORE_OBJS += $(BUILD_DIR)/march_cuda.o
+  CORE_OBJS += $(BUILD_DIR)/march_cuda.o $(BUILD_DIR)/assemble_cuda.o
 endif
 ifeq ($(USE_MPI),1)
   CORE_OBJS += $(BUILD_DIR)/dist_solver_cusolvermp.o
@@ -124,6 +124,9 @@ $(BUILD_DIR)/%.o: src/%.c $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/march_cuda.o: src/march_cuda.cu $(HEADERS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/assemble_cuda.o: src/assemble_cuda.cu $(HEADERS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/dist_solver_cusolvermp.o: src/dist_solver_cusolvermp.cu $(HEADERS) | $(BUILD_DIR)

@@ -330,22 +330,17 @@ int hob_dist_create(const hob_dist_layout_t *layout, int verbose,
     return HOB_OK;
 }
 
-int hob_dist_solve(hob_dist_ctx_t *ctx,
-                   const em_cplx_t *h_Z_loc,
-                   const em_cplx_t *h_V_all,
-                   em_cplx_t *h_I_out) {
-    if (!ctx || !h_Z_loc || !h_V_all || !h_I_out) return HOB_ERR_INVALID_ARG;
+em_cplx_t *hob_dist_device_z(hob_dist_ctx_t *ctx) {
+    return ctx ? ctx->d_Z : NULL;
+}
+
+int hob_dist_solve_device(hob_dist_ctx_t *ctx,
+                          const em_cplx_t *h_V_all,
+                          em_cplx_t *h_I_out) {
+    if (!ctx || !h_V_all || !h_I_out) return HOB_ERR_INVALID_ARG;
 
     size_t lm = ctx->lay.loc_m;
     size_t N = ctx->lay.N;
-    size_t loc_elems = ctx->lay.lld * ctx->lay.loc_n;
-
-    if (loc_elems > 0) {
-        if (cudaMemcpyAsync(ctx->d_Z, h_Z_loc, loc_elems * sizeof(em_cplx_t),
-                            cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
-            return HOB_ERR_SOLVER;
-        }
-    }
 
     if (ctx->lay.mycol == 0 && lm > 0) {
         for (size_t lr = 0; lr < lm; ++lr) {
@@ -414,8 +409,32 @@ int hob_dist_solve(hob_dist_ctx_t *ctx,
     return HOB_OK;
 }
 
+int hob_dist_solve(hob_dist_ctx_t *ctx,
+                   const em_cplx_t *h_Z_loc,
+                   const em_cplx_t *h_V_all,
+                   em_cplx_t *h_I_out) {
+    if (!ctx || !h_Z_loc || !h_V_all || !h_I_out) return HOB_ERR_INVALID_ARG;
+
+    size_t loc_elems = ctx->lay.lld * ctx->lay.loc_n;
+    if (loc_elems > 0) {
+        if (cudaMemcpyAsync(ctx->d_Z, h_Z_loc, loc_elems * sizeof(em_cplx_t),
+                            cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
+            return HOB_ERR_SOLVER;
+        }
+    }
+    return hob_dist_solve_device(ctx, h_V_all, h_I_out);
+}
+
 int hob_dist_barrier(void) {
     return (MPI_Barrier(MPI_COMM_WORLD) == MPI_SUCCESS) ? HOB_OK : HOB_ERR_SOLVER;
+}
+
+int hob_dist_allreduce_min_int(int local_val, int *global_min) {
+    if (!global_min) return HOB_ERR_INVALID_ARG;
+    return (MPI_Allreduce(&local_val, global_min, 1, MPI_INT, MPI_MIN,
+                          MPI_COMM_WORLD) == MPI_SUCCESS)
+               ? HOB_OK
+               : HOB_ERR_SOLVER;
 }
 
 const char *hob_dist_backend_name(const hob_dist_ctx_t *ctx) {
@@ -633,6 +652,10 @@ int hob_dist_ooc_create(size_t N, size_t max_slab_cols, size_t nb, int verbose,
 
     *out_ctx = ctx;
     return HOB_OK;
+}
+
+em_cplx_t *hob_dist_ooc_device_slab(hob_dist_ooc_ctx_t *ctx) {
+    return ctx ? ctx->d_slab : NULL;
 }
 
 int hob_dist_ooc_upload_slab(hob_dist_ooc_ctx_t *ctx,
