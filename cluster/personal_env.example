@@ -23,9 +23,11 @@ GCP_FLEX_ZONE=""
 GCP_IMAGE_FAMILY="em-mod-gpu"
 # GCP_IMAGE="projects/YOUR_GCP_PROJECT_ID/global/images/family/em-mod-gpu"
 
-# Optional: Cloud Batch service account name/email and VPC settings
+# Optional: Cloud Batch service account name/email and VPC settings.
+# Set GCP_SERVICE_ACCOUNT="default" to use the Compute Engine default service account
+# (recommended in managed dev projects where custom SA project-level IAM bindings are pruned).
 GCP_SA_NAME="em-mod-batch"
-# GCP_SERVICE_ACCOUNT="em-mod-batch@YOUR_GCP_PROJECT_ID.iam.gserviceaccount.com"
+# GCP_SERVICE_ACCOUNT="default"
 GCP_NETWORK="default"
 GCP_SUBNETWORK=""
 GCP_NETWORK_TAG="em-mod-batch"

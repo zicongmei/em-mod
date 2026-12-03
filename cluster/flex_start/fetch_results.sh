@@ -112,13 +112,13 @@ if (( SHOW_LOGS == 1 )); then
     --project="${PROJECT}" \
     --location="${REGION}" \
     --format="value(uid)")"
-  echo "[flex-fetch] Recent Cloud Logging entries (job_uid=${UID_VAL}):"
+  echo "[flex-fetch] Recent Cloud Logging entries (job_uid=${UID_VAL}, last ${LOG_LIMIT}):"
   gcloud logging read \
     "resource.type=\"batch.googleapis.com/Job\" AND labels.job_uid=\"${UID_VAL}\"" \
     --project="${PROJECT}" \
     --limit="${LOG_LIMIT}" \
-    --order=asc \
-    --format="value(timestamp,textPayload)"
+    --order=desc \
+    --format="value(timestamp,textPayload)" | tac
 fi
 
 if [[ -n "${BUCKET}" ]]; then

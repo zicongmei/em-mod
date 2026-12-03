@@ -37,16 +37,110 @@ if [[ -f /etc/profile.d/em-mod-mpi.sh ]]; then
   # shellcheck disable=SC1091
   source /etc/profile.d/em-mod-mpi.sh
 fi
-export PATH="/opt/em-mod/bin:/usr/local/cuda/bin:${PATH}"
+export PATH="/snap/bin:/opt/google-cloud-sdk/bin:/usr/lib/google-cloud-sdk/bin:/usr/local/google-cloud-sdk/bin:/opt/em-mod/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
-gcs_cp() {
+gcs_download_prefix() {
+  local gcs_prefix="${1%/}"
+  local dst_dir="$2"
+  mkdir -p "${dst_dir}"
   if command -v gcloud >/dev/null 2>&1; then
-    gcloud storage cp "$@"
+    gcloud storage cp -r "${gcs_prefix}/*" "${dst_dir}/"
   elif command -v gsutil >/dev/null 2>&1; then
-    gsutil -m cp "$@"
+    gsutil -m cp -r "${gcs_prefix}/*" "${dst_dir}/"
   else
-    echo "[job_runner] Error: neither gcloud nor gsutil found in PATH." >&2
-    return 1
+    python3 - "${gcs_prefix}" "${dst_dir}" <<'PYEOF'
+import json, os, sys, urllib.parse, urllib.request
+gcs_prefix, dst_dir = sys.argv[1], sys.argv[2]
+bucket, prefix = gcs_prefix[5:].split("/", 1)
+if not prefix.endswith("/"):
+    prefix += "/"
+treq = urllib.request.Request(
+    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+    headers={"Metadata-Flavor": "Google"},
+)
+tok = json.loads(urllib.request.urlopen(treq, timeout=15).read())["access_token"]
+auth = {"Authorization": f"Bearer {tok}"}
+page_token = None
+count = 0
+while True:
+    params = {"prefix": prefix}
+    if page_token:
+        params["pageToken"] = page_token
+    lurl = f"https://storage.googleapis.com/storage/v1/b/{bucket}/o?{urllib.parse.urlencode(params)}"
+    data = json.loads(urllib.request.urlopen(urllib.request.Request(lurl, headers=auth), timeout=60).read())
+    for item in data.get("items", []):
+        name = item["name"]
+        rel = name[len(prefix):]
+        if not rel or rel.endswith("/"):
+            continue
+        out_path = os.path.join(dst_dir, rel)
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        durl = f"https://storage.googleapis.com/storage/v1/b/{bucket}/o/{urllib.parse.quote(name, safe='')}?alt=media"
+        with urllib.request.urlopen(urllib.request.Request(durl, headers=auth), timeout=300) as r, open(out_path, "wb") as f:
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+        count += 1
+    page_token = data.get("nextPageToken")
+    if not page_token:
+        break
+if count == 0:
+    raise RuntimeError(f"No objects found under {gcs_prefix}/")
+print(f"[job_runner] Downloaded {count} file(s) via GCS REST API.")
+PYEOF
+  fi
+}
+
+gcs_upload_dir() {
+  local src_dir="$1"
+  local gcs_prefix="${2%/}"
+  shopt -s nullglob
+  local files=("${src_dir}"/*)
+  shopt -u nullglob
+  if (( ${#files[@]} == 0 )); then
+    return 0
+  fi
+  if command -v gcloud >/dev/null 2>&1; then
+    gcloud storage cp -r "${files[@]}" "${gcs_prefix}/"
+  elif command -v gsutil >/dev/null 2>&1; then
+    gsutil -m cp -r "${files[@]}" "${gcs_prefix}/"
+  else
+    python3 - "${src_dir}" "${gcs_prefix}" <<'PYEOF'
+import json, os, sys, urllib.parse, urllib.request
+src_dir, gcs_prefix = sys.argv[1], sys.argv[2]
+bucket, prefix = gcs_prefix[5:].split("/", 1)
+if not prefix.endswith("/"):
+    prefix += "/"
+treq = urllib.request.Request(
+    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+    headers={"Metadata-Flavor": "Google"},
+)
+tok = json.loads(urllib.request.urlopen(treq, timeout=15).read())["access_token"]
+count = 0
+for root, _, filenames in os.walk(src_dir):
+    for fn in filenames:
+        full = os.path.join(root, fn)
+        rel = os.path.relpath(full, src_dir).replace(os.sep, "/")
+        obj_name = prefix + rel
+        uurl = f"https://storage.googleapis.com/upload/storage/v1/b/{bucket}/o?uploadType=media&name={urllib.parse.quote(obj_name, safe='')}"
+        with open(full, "rb") as f:
+            body = f.read()
+        req = urllib.request.Request(
+            uurl,
+            data=body,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(len(body)),
+            },
+        )
+        urllib.request.urlopen(req, timeout=300).read()
+        count += 1
+print(f"[job_runner] Uploaded {count} file(s) via GCS REST API.")
+PYEOF
   fi
 }
 
@@ -142,8 +236,98 @@ ensure_solver_binary() {
   exit 1
 }
 
+prepare_run_cfg() {
+  local orig_cfg="${INPUT_DIR}/${CFG_BASENAME}"
+  local run_cfg="${INPUT_DIR}/.batch_run.cfg"
+  local ooc_dir="/tmp/em_ooc"
+  if mountpoint -q "${NVME_MOUNT}" 2>/dev/null; then
+    ooc_dir="${NVME_MOUNT}/em_ooc"
+  fi
+  if [[ ! -f "${orig_cfg}" ]]; then
+    echo "[job_runner][node ${TASK_INDEX}] Error: config file '${orig_cfg}' not found in ${INPUT_DIR}." >&2
+    exit 1
+  fi
+
+  python3 - "${orig_cfg}" "${run_cfg}" "${INPUT_DIR}" "${OUTPUT_DIR}" "${ooc_dir}" \
+    "${SOLVER_BIN}" "${OOC_MAX_MEM_GIB:-}" "${KEEP_OOC_DIR:-0}" <<'PYEOF'
+import os
+import sys
+
+orig_cfg, run_cfg, input_dir, output_dir, ooc_dir, solver_bin, ooc_max_mem, keep_ooc = sys.argv[1:]
+
+output_keys = {
+    "out_freq_csv",
+    "out_current_msh",
+    "out_laguerre_csv",
+    "out_laguerre_bin",
+    "out_time_csv",
+}
+supports_ooc = solver_bin.startswith("em_hob") or solver_bin.startswith("em_mod")
+
+seen_keys = set()
+out_lines = []
+
+with open(orig_cfg, "r", encoding="utf-8") as f:
+    for raw in f:
+        line = raw.rstrip("\r\n")
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            out_lines.append(line)
+            continue
+
+        key_raw, val_raw = stripped.split("=", 1)
+        key = key_raw.strip()
+        key_l = key.lower()
+        val = val_raw.split("#", 1)[0].strip()
+        seen_keys.add(key_l)
+
+        if key_l in ("mesh", "mesh_path"):
+            cand1 = val if os.path.isabs(val) else os.path.join(input_dir, val)
+            cand2 = os.path.join(input_dir, os.path.basename(val))
+            if os.path.isfile(cand1):
+                new_val = cand1
+            elif os.path.isfile(cand2):
+                new_val = cand2
+            else:
+                new_val = val
+            out_lines.append(f"{key} = {new_val}")
+        elif key_l in output_keys:
+            if val:
+                out_lines.append(f"{key} = {os.path.join(output_dir, os.path.basename(val))}")
+            else:
+                out_lines.append(line)
+        elif key_l == "ooc_dir" and supports_ooc and keep_ooc != "1":
+            out_lines.append(f"ooc_dir = {ooc_dir}")
+        elif key_l == "ooc_max_mem_gib" and supports_ooc and ooc_max_mem:
+            out_lines.append(f"ooc_max_mem_gib = {ooc_max_mem}")
+        else:
+            out_lines.append(line)
+
+if supports_ooc:
+    if "ooc_dir" not in seen_keys and keep_ooc != "1":
+        out_lines.append(f"ooc_dir = {ooc_dir}")
+    if ooc_max_mem and "ooc_max_mem_gib" not in seen_keys:
+        out_lines.append(f"ooc_max_mem_gib = {ooc_max_mem}")
+
+if solver_bin.startswith("em_hob") and "out_freq_csv" not in seen_keys:
+    out_lines.append(f"out_freq_csv = {os.path.join(output_dir, 'weights_hob.csv')}")
+elif solver_bin.startswith("em_fd") and "out_freq_csv" not in seen_keys:
+    out_lines.append(f"out_freq_csv = {os.path.join(output_dir, 'weights_freq.csv')}")
+elif solver_bin.startswith("em_mod") and "out_laguerre_csv" not in seen_keys:
+    out_lines.append(f"out_laguerre_csv = {os.path.join(output_dir, 'weights_laguerre.csv')}")
+
+with open(run_cfg, "w", encoding="utf-8") as f:
+    f.write("\n".join(out_lines) + "\n")
+PYEOF
+}
+
 if [[ "${MODE}" == "setup" ]]; then
   echo "[job_runner][node ${TASK_INDEX}/${TASK_COUNT}] Host=$(hostname) User=$(whoami)"
+  # On Ubuntu 24.04 (socket-activated ssh.socket), Cloud Batch's permissiveSsh setup
+  # may skip reloading sshd if sshd.service wasn't active yet; ensure ssh picks up config.
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+  fi
   setup_nvme_storage
   ensure_solver_binary
 
@@ -151,7 +335,9 @@ if [[ "${MODE}" == "setup" ]]; then
   chmod 1777 "${WORK_DIR}" "${INPUT_DIR}" "${OUTPUT_DIR}"
 
   echo "[job_runner][node ${TASK_INDEX}] Downloading inputs from ${GCS_INPUT_URI}/ -> ${INPUT_DIR}/..."
-  gcs_cp -r "${GCS_INPUT_URI%/}/*" "${INPUT_DIR}/"
+  gcs_download_prefix "${GCS_INPUT_URI}" "${INPUT_DIR}"
+  # Generate .batch_run.cfg on EVERY node so all MPI ranks read the same local file
+  prepare_run_cfg
   ls -lh "${INPUT_DIR}"
 
   if command -v nvidia-smi >/dev/null 2>&1; then
@@ -219,7 +405,7 @@ PYEOF
 
   echo "[job_runner][head] Uploading ${OUTPUT_DIR}/* -> ${GCS_OUTPUT_URI%/}/ (exit_code=${final_rc})..."
   ls -lh "${OUTPUT_DIR}" || true
-  gcs_cp -r "${OUTPUT_DIR}/*" "${GCS_OUTPUT_URI%/}/" || echo "[job_runner][head] WARNING: GCS upload failed!" >&2
+  gcs_upload_dir "${OUTPUT_DIR}" "${GCS_OUTPUT_URI}" || echo "[job_runner][head] WARNING: GCS upload failed!" >&2
 }
 trap upload_results EXIT
 
@@ -254,89 +440,21 @@ TOTAL_NP=$((NUM_HOSTS * GPUS_PER_NODE))
 echo "[job_runner][head] Hostfile (${NUM_HOSTS} nodes x ${GPUS_PER_NODE} GPUs = ${TOTAL_NP} MPI ranks):"
 cat "${HOSTFILE}"
 
-# Prepare runtime .cfg: resolve mesh_path in /work/input, route OOC to NVMe,
-# and direct all solver output files into /work/output so they upload to GCS.
-ORIG_CFG="${INPUT_DIR}/${CFG_BASENAME}"
-RUN_CFG="${INPUT_DIR}/.batch_run.cfg"
-if [[ ! -f "${ORIG_CFG}" ]]; then
-  echo "[job_runner][head] Error: config file '${ORIG_CFG}' not found in ${INPUT_DIR}." >&2
-  exit 1
+if (( NUM_HOSTS > 1 )); then
+  echo "[job_runner][head] Verifying passwordless SSH to peer nodes..."
+  while IFS= read -r line; do
+    peer="$(echo "${line}" | awk '{print $1}')"
+    [[ -z "${peer}" ]] && continue
+    ssh -n -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      "${peer}" 'echo "  SSH OK: $(hostname)"'
+  done < "${HOSTFILE}"
 fi
 
-python3 - "${ORIG_CFG}" "${RUN_CFG}" "${INPUT_DIR}" "${OUTPUT_DIR}" "${OOC_DIR}" \
-  "${SOLVER_BIN}" "${OOC_MAX_MEM_GIB:-}" "${KEEP_OOC_DIR:-0}" <<'PYEOF'
-import os
-import sys
-
-orig_cfg, run_cfg, input_dir, output_dir, ooc_dir, solver_bin, ooc_max_mem, keep_ooc = sys.argv[1:]
-
-output_keys = {
-    "out_freq_csv",
-    "out_current_msh",
-    "out_laguerre_csv",
-    "out_laguerre_bin",
-    "out_time_csv",
-}
-supports_ooc = solver_bin.startswith("em_hob") or solver_bin.startswith("em_mod")
-
-seen_keys = set()
-out_lines = []
-
-with open(orig_cfg, "r", encoding="utf-8") as f:
-    for raw in f:
-        line = raw.rstrip("\r\n")
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            out_lines.append(line)
-            continue
-
-        key_raw, val_raw = stripped.split("=", 1)
-        key = key_raw.strip()
-        key_l = key.lower()
-        val = val_raw.split("#", 1)[0].strip()
-        seen_keys.add(key_l)
-
-        if key_l in ("mesh", "mesh_path"):
-            # Keep if valid relative to input_dir, otherwise fall back to basename in input_dir
-            cand1 = val if os.path.isabs(val) else os.path.join(input_dir, val)
-            cand2 = os.path.join(input_dir, os.path.basename(val))
-            if os.path.isfile(cand1):
-                new_val = cand1
-            elif os.path.isfile(cand2):
-                new_val = cand2
-            else:
-                new_val = val
-            out_lines.append(f"{key} = {new_val}")
-        elif key_l in output_keys:
-            if val:
-                out_lines.append(f"{key} = {os.path.join(output_dir, os.path.basename(val))}")
-            else:
-                out_lines.append(line)
-        elif key_l == "ooc_dir" and supports_ooc and keep_ooc != "1":
-            out_lines.append(f"ooc_dir = {ooc_dir}")
-        elif key_l == "ooc_max_mem_gib" and supports_ooc and ooc_max_mem:
-            out_lines.append(f"ooc_max_mem_gib = {ooc_max_mem}")
-        else:
-            out_lines.append(line)
-
-# Inject OOC overrides if not already present in the original .cfg
-if supports_ooc:
-    if "ooc_dir" not in seen_keys and keep_ooc != "1":
-        out_lines.append(f"ooc_dir = {ooc_dir}")
-    if ooc_max_mem and "ooc_max_mem_gib" not in seen_keys:
-        out_lines.append(f"ooc_max_mem_gib = {ooc_max_mem}")
-
-# Ensure default output CSV is captured in /work/output even if omitted from .cfg
-if solver_bin.startswith("em_hob") and "out_freq_csv" not in seen_keys:
-    out_lines.append(f"out_freq_csv = {os.path.join(output_dir, 'weights_hob.csv')}")
-elif solver_bin.startswith("em_fd") and "out_freq_csv" not in seen_keys:
-    out_lines.append(f"out_freq_csv = {os.path.join(output_dir, 'weights_freq.csv')}")
-elif solver_bin.startswith("em_mod") and "out_laguerre_csv" not in seen_keys:
-    out_lines.append(f"out_laguerre_csv = {os.path.join(output_dir, 'weights_laguerre.csv')}")
-
-with open(run_cfg, "w", encoding="utf-8") as f:
-    f.write("\n".join(out_lines) + "\n")
-PYEOF
+# Runtime .cfg was generated on every node during setup; verify & save copy to output
+RUN_CFG="${INPUT_DIR}/.batch_run.cfg"
+if [[ ! -f "${RUN_CFG}" ]]; then
+  prepare_run_cfg
+fi
 
 cp "${RUN_CFG}" "${OUTPUT_DIR}/effective_run.cfg"
 echo "[job_runner][head] Effective solver config:"

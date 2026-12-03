@@ -103,7 +103,8 @@ Solver & Runtime:
                               (slower startup; use only if you haven't run build_image.sh)
   --boot-disk-gb <GB>         Boot disk size in GiB (default: 100)
   --boot-disk-type <type>     Boot disk type (default: pd-balanced)
-  --service-account <email>   VM service account (default: em-mod-batch@<project>.iam.gserviceaccount.com)
+  --service-account <email>   VM service account (default: em-mod-batch@<project>.iam.gserviceaccount.com;
+                              pass "default" to use the Compute Engine default service account)
   --network <net>             VPC network name (default: default)
   --subnetwork <subnet>       Optional VPC subnetwork name
   --network-tag <tag>         VM network tag for MPI firewall rule (default: em-mod-batch)
@@ -200,7 +201,9 @@ fi
 # Cloud Batch job names must be lowercase letters, numbers, and hyphens (<=63 chars)
 JOB_NAME="$(echo "${JOB_NAME}" | tr '[:upper:]_' '[:lower:]-' | sed -E 's/[^a-z0-9-]//g' | cut -c1-63)"
 
-if [[ -z "${SERVICE_ACCOUNT}" ]]; then
+if [[ "${SERVICE_ACCOUNT}" == "default" || "${SERVICE_ACCOUNT}" == "DEFAULT" ]]; then
+  SERVICE_ACCOUNT=""
+elif [[ -z "${SERVICE_ACCOUNT}" && -n "${SA_NAME}" ]]; then
   SERVICE_ACCOUNT="${SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
 fi
 
@@ -348,19 +351,42 @@ if repo_url:
     env_vars["FALLBACK_BRANCH"] = branch or "main"
 
 bootstrap_setup = (
-    "set -euo pipefail\n"
+    "#!/bin/bash\n"
+    "set -eu\n"
+    "export PATH=\"/snap/bin:/opt/google-cloud-sdk/bin:/usr/lib/google-cloud-sdk/bin:/usr/local/google-cloud-sdk/bin:/opt/em-mod/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}\"\n"
     "mkdir -p /work/scripts\n"
     "if command -v gcloud >/dev/null 2>&1; then\n"
     "  gcloud storage cp \"${GCS_RUNNER_URI}\" /work/scripts/job_runner.sh\n"
-    "else\n"
+    "elif command -v gsutil >/dev/null 2>&1; then\n"
     "  gsutil cp \"${GCS_RUNNER_URI}\" /work/scripts/job_runner.sh\n"
+    "else\n"
+    "  python3 - \"${GCS_RUNNER_URI}\" /work/scripts/job_runner.sh <<'PYEOF'\n"
+    "import json, sys, urllib.parse, urllib.request\n"
+    "uri, dst = sys.argv[1], sys.argv[2]\n"
+    "bucket, obj = uri[5:].split('/', 1)\n"
+    "treq = urllib.request.Request(\n"
+    "    'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',\n"
+    "    headers={'Metadata-Flavor': 'Google'},\n"
+    ")\n"
+    "tok = json.loads(urllib.request.urlopen(treq, timeout=15).read())['access_token']\n"
+    "url = f'https://storage.googleapis.com/storage/v1/b/{bucket}/o/{urllib.parse.quote(obj, safe=\"\")}?alt=media'\n"
+    "req = urllib.request.Request(url, headers={'Authorization': f'Bearer {tok}'})\n"
+    "with urllib.request.urlopen(req, timeout=120) as r, open(dst, 'wb') as f:\n"
+    "    while True:\n"
+    "        chunk = r.read(1 << 20)\n"
+    "        if not chunk:\n"
+    "            break\n"
+    "        f.write(chunk)\n"
+    "PYEOF\n"
     "fi\n"
     "chmod +x /work/scripts/job_runner.sh\n"
     "exec bash /work/scripts/job_runner.sh setup\n"
 )
 
 bootstrap_run = (
-    "set -euo pipefail\n"
+    "#!/bin/bash\n"
+    "set -eu\n"
+    "export PATH=\"/snap/bin:/opt/google-cloud-sdk/bin:/usr/lib/google-cloud-sdk/bin:/usr/local/google-cloud-sdk/bin:/opt/em-mod/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}\"\n"
     "exec bash /work/scripts/job_runner.sh run\n"
 )
 
@@ -413,9 +439,6 @@ alloc_policy = {
             "installGpuDrivers": False,
         }
     ],
-    "serviceAccount": {
-        "email": service_account,
-    },
     "network": {
         "networkInterfaces": [net_iface],
     },
@@ -426,6 +449,8 @@ alloc_policy = {
         "provisioning": provisioning.lower().replace("_", "-"),
     },
 }
+if service_account:
+    alloc_policy["serviceAccount"] = {"email": service_account}
 
 if zone:
     alloc_policy["location"] = {"allowedLocations": [f"zones/{zone}"]}
@@ -508,7 +533,12 @@ if [[ -n "${MESH_PATH}" ]]; then
   gcloud storage cp "${MESH_PATH}" "${GCS_INPUT_URI}/$(basename "${MESH_PATH}")"
 fi
 if [[ -n "${INPUT_DIR}" ]]; then
-  gcloud storage cp -r "${INPUT_DIR%/}/*" "${GCS_INPUT_URI}/"
+  shopt -s nullglob
+  IN_FILES=("${INPUT_DIR%/}"/*)
+  shopt -u nullglob
+  if (( ${#IN_FILES[@]} > 0 )); then
+    gcloud storage cp -r "${IN_FILES[@]}" "${GCS_INPUT_URI}/"
+  fi
 fi
 
 echo "[flex-submit] 2/2 Submitting Cloud Batch job '${JOB_NAME}' to ${REGION}..."
