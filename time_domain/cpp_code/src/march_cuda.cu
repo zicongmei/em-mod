@@ -193,7 +193,8 @@ __device__ static __forceinline__ void dev_accum_lag_pair(
 constexpr std::size_t kFarTileTris = 64;
 
 __global__ void kernel_march_far(
-    std::size_t num_tris, int nq, int deg_i, std::size_t deg_count,
+    std::size_t num_tris, std::size_t obs_offset, std::size_t obs_stride, std::size_t n_owned_tris,
+    int nq, int deg_i, std::size_t deg_count,
     Real s, Real far_ratio,
     const Real* __restrict__ pos_x,
     const Real* __restrict__ pos_y,
@@ -215,10 +216,13 @@ __global__ void kernel_march_far(
     Real* __restrict__ out_Wy,
     Real* __restrict__ out_Wz,
     Real* __restrict__ out_S) {
-    const std::size_t total_obs = num_tris * static_cast<std::size_t>(nq);
-    const std::size_t obs_idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::size_t p = obs_idx / static_cast<std::size_t>(nq);
-    const bool valid = (obs_idx < total_obs) && (has_rwg[p] != 0);
+    const std::size_t total_owned = n_owned_tris * static_cast<std::size_t>(nq);
+    const std::size_t loc_obs = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t loc_p = loc_obs / static_cast<std::size_t>(nq);
+    const std::size_t a = loc_obs - loc_p * static_cast<std::size_t>(nq);
+    const std::size_t p = obs_offset + loc_p * obs_stride;
+    const std::size_t obs_idx = p * static_cast<std::size_t>(nq) + a;
+    const bool valid = (loc_obs < total_owned) && (p < num_tris) && (has_rwg[p] != 0);
 
     Real rax = Real{0}, ray = Real{0}, raz = Real{0};
     Real pcx = Real{0}, pcy = Real{0}, pcz = Real{0}, ph = Real{0};
@@ -284,7 +288,7 @@ __global__ void kernel_march_far(
         __syncthreads();
     }
 
-    if (obs_idx < total_obs) {
+    if (loc_obs < total_owned && p < num_tris) {
         out_Wx[obs_idx] = Wa_x;
         out_Wy[obs_idx] = Wa_y;
         out_Wz[obs_idx] = Wa_z;
@@ -293,7 +297,8 @@ __global__ void kernel_march_far(
 }
 
 __global__ void kernel_march_sparse(
-    std::size_t num_tris, int nq, int deg_i, std::size_t deg_count, Real s,
+    std::size_t num_tris, std::size_t obs_offset, std::size_t obs_stride, std::size_t n_owned_tris,
+    int nq, int deg_i, std::size_t deg_count, Real s,
     const Real* __restrict__ pos_x,
     const Real* __restrict__ pos_y,
     const Real* __restrict__ pos_z,
@@ -312,11 +317,15 @@ __global__ void kernel_march_sparse(
     Real* __restrict__ out_Wy,
     Real* __restrict__ out_Wz,
     Real* __restrict__ out_S) {
-    const std::size_t total_obs = num_tris * static_cast<std::size_t>(nq);
-    const std::size_t obs_idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (obs_idx >= total_obs) return;
+    const std::size_t total_owned = n_owned_tris * static_cast<std::size_t>(nq);
+    const std::size_t loc_obs = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (loc_obs >= total_owned) return;
 
-    const std::size_t p = obs_idx / static_cast<std::size_t>(nq);
+    const std::size_t loc_p = loc_obs / static_cast<std::size_t>(nq);
+    const std::size_t a = loc_obs - loc_p * static_cast<std::size_t>(nq);
+    const std::size_t p = obs_offset + loc_p * obs_stride;
+    if (p >= num_tris) return;
+    const std::size_t obs_idx = p * static_cast<std::size_t>(nq) + a;
     if (!has_rwg[p]) {
         out_Wx[obs_idx] = Real{0};
         out_Wy[obs_idx] = Real{0};
@@ -362,6 +371,8 @@ struct CudaTriangleMarcher::Impl {
     std::size_t num_tris = 0;
     std::size_t max_degree = 0;
     std::size_t deg_count = 0;
+    std::size_t obs_offset = 0;
+    std::size_t obs_stride = 1;
     std::array<int, 3> n_pts = {0, 0, 0};
     std::array<std::size_t, 3> q_total = {0, 0, 0};
     Real scale_s = Real{0};
@@ -553,6 +564,12 @@ CudaTriangleMarcher::CudaTriangleMarcher(const InitData& init)
 
 CudaTriangleMarcher::~CudaTriangleMarcher() = default;
 
+void CudaTriangleMarcher::set_obs_partition(std::size_t obs_offset,
+                                            std::size_t obs_stride) noexcept {
+    impl_->obs_offset = obs_offset;
+    impl_->obs_stride = (obs_stride > 0) ? obs_stride : 1;
+}
+
 void CudaTriangleMarcher::push_degree(std::size_t deg_j,
                                       const std::array<const Real*, 3>& ex_slice,
                                       const std::array<const Real*, 3>& ey_slice,
@@ -589,68 +606,82 @@ void CudaTriangleMarcher::eval_degree(std::size_t deg_i,
                                       const std::array<Real*, 3>& out_s) const {
     const int threads = 128;
     const int i = static_cast<int>(deg_i);
+    const std::size_t n_owned_tris =
+        (impl_->obs_offset < impl_->num_tris)
+            ? ((impl_->num_tris - 1 - impl_->obs_offset) / impl_->obs_stride + 1)
+            : 0;
 
-    // Tier 2 (far)
-    {
-        const int blocks = static_cast<int>((impl_->q_total[2] + threads - 1) / threads);
-        kernel_march_far<<<blocks, threads>>>(
-            impl_->num_tris, impl_->n_pts[2], i, impl_->deg_count,
-            impl_->scale_s, impl_->far_ratio,
-            impl_->d_pos_x[2], impl_->d_pos_y[2], impl_->d_pos_z[2], impl_->d_aw[2],
-            impl_->d_tri_cx, impl_->d_tri_cy, impl_->d_tri_cz, impl_->d_tri_h, impl_->d_has_rwg,
-            impl_->d_Ex[2], impl_->d_Ey[2], impl_->d_Ez[2], impl_->d_D,
-            impl_->d_inv_k, impl_->d_c1_k, impl_->d_c2_k,
-            impl_->d_Wx[2], impl_->d_Wy[2], impl_->d_Wz[2], impl_->d_S[2]);
-    }
+    if (n_owned_tris > 0) {
+        // Tier 2 (far)
+        {
+            const std::size_t owned_q = n_owned_tris * static_cast<std::size_t>(impl_->n_pts[2]);
+            const int blocks = static_cast<int>((owned_q + threads - 1) / threads);
+            kernel_march_far<<<blocks, threads>>>(
+                impl_->num_tris, impl_->obs_offset, impl_->obs_stride, n_owned_tris,
+                impl_->n_pts[2], i, impl_->deg_count,
+                impl_->scale_s, impl_->far_ratio,
+                impl_->d_pos_x[2], impl_->d_pos_y[2], impl_->d_pos_z[2], impl_->d_aw[2],
+                impl_->d_tri_cx, impl_->d_tri_cy, impl_->d_tri_cz, impl_->d_tri_h, impl_->d_has_rwg,
+                impl_->d_Ex[2], impl_->d_Ey[2], impl_->d_Ez[2], impl_->d_D,
+                impl_->d_inv_k, impl_->d_c1_k, impl_->d_c2_k,
+                impl_->d_Wx[2], impl_->d_Wy[2], impl_->d_Wz[2], impl_->d_S[2]);
+        }
 
-    // Tier 1 (mid)
-    if (impl_->d_mid_idx) {
-        const int blocks = static_cast<int>((impl_->q_total[1] + threads - 1) / threads);
-        kernel_march_sparse<<<blocks, threads>>>(
-            impl_->num_tris, impl_->n_pts[1], i, impl_->deg_count, impl_->scale_s,
-            impl_->d_pos_x[1], impl_->d_pos_y[1], impl_->d_pos_z[1], impl_->d_aw[1],
-            impl_->d_has_rwg, impl_->d_mid_ptr, impl_->d_mid_idx,
-            impl_->d_Ex[1], impl_->d_Ey[1], impl_->d_Ez[1], impl_->d_D,
-            impl_->d_inv_k, impl_->d_c1_k, impl_->d_c2_k,
-            impl_->d_Wx[1], impl_->d_Wy[1], impl_->d_Wz[1], impl_->d_S[1]);
-    } else {
-        const std::size_t qb = impl_->q_total[1] * sizeof(Real);
-        check_cuda(cudaMemset(impl_->d_Wx[1], 0, qb), "memset Wx mid");
-        check_cuda(cudaMemset(impl_->d_Wy[1], 0, qb), "memset Wy mid");
-        check_cuda(cudaMemset(impl_->d_Wz[1], 0, qb), "memset Wz mid");
-        check_cuda(cudaMemset(impl_->d_S[1], 0, qb), "memset S mid");
-    }
+        // Tier 1 (mid)
+        if (impl_->d_mid_idx) {
+            const std::size_t owned_q = n_owned_tris * static_cast<std::size_t>(impl_->n_pts[1]);
+            const int blocks = static_cast<int>((owned_q + threads - 1) / threads);
+            kernel_march_sparse<<<blocks, threads>>>(
+                impl_->num_tris, impl_->obs_offset, impl_->obs_stride, n_owned_tris,
+                impl_->n_pts[1], i, impl_->deg_count, impl_->scale_s,
+                impl_->d_pos_x[1], impl_->d_pos_y[1], impl_->d_pos_z[1], impl_->d_aw[1],
+                impl_->d_has_rwg, impl_->d_mid_ptr, impl_->d_mid_idx,
+                impl_->d_Ex[1], impl_->d_Ey[1], impl_->d_Ez[1], impl_->d_D,
+                impl_->d_inv_k, impl_->d_c1_k, impl_->d_c2_k,
+                impl_->d_Wx[1], impl_->d_Wy[1], impl_->d_Wz[1], impl_->d_S[1]);
+        } else {
+            const std::size_t qb = impl_->q_total[1] * sizeof(Real);
+            check_cuda(cudaMemset(impl_->d_Wx[1], 0, qb), "memset Wx mid");
+            check_cuda(cudaMemset(impl_->d_Wy[1], 0, qb), "memset Wy mid");
+            check_cuda(cudaMemset(impl_->d_Wz[1], 0, qb), "memset Wz mid");
+            check_cuda(cudaMemset(impl_->d_S[1], 0, qb), "memset S mid");
+        }
 
-    // Tier 0 (near)
-    if (impl_->d_near_idx) {
-        const int blocks = static_cast<int>((impl_->q_total[0] + threads - 1) / threads);
-        kernel_march_sparse<<<blocks, threads>>>(
-            impl_->num_tris, impl_->n_pts[0], i, impl_->deg_count, impl_->scale_s,
-            impl_->d_pos_x[0], impl_->d_pos_y[0], impl_->d_pos_z[0], impl_->d_aw[0],
-            impl_->d_has_rwg, impl_->d_near_ptr, impl_->d_near_idx,
-            impl_->d_Ex[0], impl_->d_Ey[0], impl_->d_Ez[0], impl_->d_D,
-            impl_->d_inv_k, impl_->d_c1_k, impl_->d_c2_k,
-            impl_->d_Wx[0], impl_->d_Wy[0], impl_->d_Wz[0], impl_->d_S[0]);
-    } else {
-        const std::size_t qb = impl_->q_total[0] * sizeof(Real);
-        check_cuda(cudaMemset(impl_->d_Wx[0], 0, qb), "memset Wx near");
-        check_cuda(cudaMemset(impl_->d_Wy[0], 0, qb), "memset Wy near");
-        check_cuda(cudaMemset(impl_->d_Wz[0], 0, qb), "memset Wz near");
-        check_cuda(cudaMemset(impl_->d_S[0], 0, qb), "memset S near");
+        // Tier 0 (near)
+        if (impl_->d_near_idx) {
+            const std::size_t owned_q = n_owned_tris * static_cast<std::size_t>(impl_->n_pts[0]);
+            const int blocks = static_cast<int>((owned_q + threads - 1) / threads);
+            kernel_march_sparse<<<blocks, threads>>>(
+                impl_->num_tris, impl_->obs_offset, impl_->obs_stride, n_owned_tris,
+                impl_->n_pts[0], i, impl_->deg_count, impl_->scale_s,
+                impl_->d_pos_x[0], impl_->d_pos_y[0], impl_->d_pos_z[0], impl_->d_aw[0],
+                impl_->d_has_rwg, impl_->d_near_ptr, impl_->d_near_idx,
+                impl_->d_Ex[0], impl_->d_Ey[0], impl_->d_Ez[0], impl_->d_D,
+                impl_->d_inv_k, impl_->d_c1_k, impl_->d_c2_k,
+                impl_->d_Wx[0], impl_->d_Wy[0], impl_->d_Wz[0], impl_->d_S[0]);
+        } else {
+            const std::size_t qb = impl_->q_total[0] * sizeof(Real);
+            check_cuda(cudaMemset(impl_->d_Wx[0], 0, qb), "memset Wx near");
+            check_cuda(cudaMemset(impl_->d_Wy[0], 0, qb), "memset Wy near");
+            check_cuda(cudaMemset(impl_->d_Wz[0], 0, qb), "memset Wz near");
+            check_cuda(cudaMemset(impl_->d_S[0], 0, qb), "memset S near");
+        }
     }
 
     check_cuda(cudaDeviceSynchronize(), "march kernel sync");
 
-    for (int t = 0; t < 3; ++t) {
-        const std::size_t qb = impl_->q_total[t] * sizeof(Real);
-        check_cuda(cudaMemcpy(out_wx[t], impl_->d_Wx[t], qb, cudaMemcpyDeviceToHost),
-                   "eval_degree Wx D2H");
-        check_cuda(cudaMemcpy(out_wy[t], impl_->d_Wy[t], qb, cudaMemcpyDeviceToHost),
-                   "eval_degree Wy D2H");
-        check_cuda(cudaMemcpy(out_wz[t], impl_->d_Wz[t], qb, cudaMemcpyDeviceToHost),
-                   "eval_degree Wz D2H");
-        check_cuda(cudaMemcpy(out_s[t], impl_->d_S[t], qb, cudaMemcpyDeviceToHost),
-                   "eval_degree S D2H");
+    if (n_owned_tris > 0) {
+        for (int t = 0; t < 3; ++t) {
+            const std::size_t qb = impl_->q_total[t] * sizeof(Real);
+            check_cuda(cudaMemcpy(out_wx[t], impl_->d_Wx[t], qb, cudaMemcpyDeviceToHost),
+                       "eval_degree Wx D2H");
+            check_cuda(cudaMemcpy(out_wy[t], impl_->d_Wy[t], qb, cudaMemcpyDeviceToHost),
+                       "eval_degree Wy D2H");
+            check_cuda(cudaMemcpy(out_wz[t], impl_->d_Wz[t], qb, cudaMemcpyDeviceToHost),
+                       "eval_degree Wz D2H");
+            check_cuda(cudaMemcpy(out_s[t], impl_->d_S[t], qb, cudaMemcpyDeviceToHost),
+                       "eval_degree S D2H");
+        }
     }
 }
 

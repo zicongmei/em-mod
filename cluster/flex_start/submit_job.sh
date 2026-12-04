@@ -172,10 +172,13 @@ if [[ ! -f "${CFG_PATH}" ]]; then
 fi
 
 case "${SOLVER}" in
-  hob|em_hob) SOLVER_BASE="em_hob"; SOLVER_SHORT="hob" ;;
-  fd|em_fd)   SOLVER_BASE="em_fd";  SOLVER_SHORT="fd" ;;
-  mod|em_mod) SOLVER_BASE="em_mod"; SOLVER_SHORT="mod" ;;
-  *) echo "Error: --solver must be hob, fd, or mod (got '${SOLVER}')." >&2; exit 1 ;;
+  hob|em_hob)         SOLVER_BASE="em_hob";     SOLVER_SHORT="hob" ;;
+  fd|em_fd)           SOLVER_BASE="em_fd";      SOLVER_SHORT="fd" ;;
+  mod|em_mod)         SOLVER_BASE="em_mod";     SOLVER_SHORT="mod" ;;
+  hob_cpp|em_hob_cpp) SOLVER_BASE="em_hob_cpp"; SOLVER_SHORT="hobcpp" ;;
+  fd_cpp|em_fd_cpp)   SOLVER_BASE="em_fd_cpp";  SOLVER_SHORT="fdcpp" ;;
+  mod_cpp|em_mod_cpp) SOLVER_BASE="em_mod_cpp"; SOLVER_SHORT="modcpp" ;;
+  *) echo "Error: --solver must be hob, fd, mod, hob_cpp, fd_cpp, or mod_cpp (got '${SOLVER}')." >&2; exit 1 ;;
 esac
 
 case "${PRECISION}" in

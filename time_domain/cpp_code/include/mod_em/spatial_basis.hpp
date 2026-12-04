@@ -83,6 +83,11 @@ class RwgBasis final : public SpatialBasis {
         return is_plus ? div_plus_ : div_minus_;
     }
 
+    // Signed linear basis scale factor (+l_n / (2 A+) on T+, -l_n / (2 A-) on T-).
+    double scale(bool is_plus) const noexcept {
+        return is_plus ? scale_plus_ : scale_minus_;
+    }
+
   private:
     std::size_t tri_plus_ = 0;
     std::size_t tri_minus_ = 0;

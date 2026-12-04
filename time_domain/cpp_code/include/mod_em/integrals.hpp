@@ -90,6 +90,28 @@ struct QuadratureOptions {
 };
 
 class CudaTriangleMarcher;
+class CudaRwgAssembler;
+
+// Target buffer descriptor for column-major static matrix assembly.
+// Supports full N x N (single-node), 2D block-cyclic distributed tiles (MPI),
+// and Out-of-Core column slabs [col0, col1).
+struct MatrixAssemblyTarget {
+    Real* alpha = nullptr;
+    Real* beta = nullptr;
+    std::size_t n = 0;
+    bool distributed = false;
+    bool ooc_mode = false;
+    std::size_t col0 = 0;
+    std::size_t col1 = 0;
+    std::size_t mb = 0;
+    std::size_t nb = 0;
+    std::size_t nprow = 1;
+    std::size_t npcol = 1;
+    std::size_t myrow = 0;
+    std::size_t mycol = 0;
+    std::size_t lld = 0;
+    std::size_t loc_n = 0;
+};
 
 // Computes static-like instantaneous Galerkin matrices alpha & beta [Eqs. (3.13a)-(3.13b)]
 // and fused retarded Green's history contractions [Eqs. (3.19)-(3.24)] across all
@@ -102,11 +124,14 @@ class GalerkinInteractionEngine {
       public:
         TriangleMarchState(const GalerkinInteractionEngine& engine,
                            std::size_t max_degree,
-                           bool use_cuda);
+                           bool use_cuda,
+                           bool strict_cuda = false);
         ~TriangleMarchState();
 
         TriangleMarchState(const TriangleMarchState&) = delete;
         TriangleMarchState& operator=(const TriangleMarchState&) = delete;
+
+        void set_obs_partition(std::size_t obs_offset, std::size_t obs_stride) noexcept;
 
         bool using_cuda() const noexcept {
 #ifdef LINALG_HAVE_CUDA
@@ -131,6 +156,8 @@ class GalerkinInteractionEngine {
         std::size_t num_tris_ = 0;
         std::size_t max_degree_ = 0;
         std::size_t deg_count_ = 0;
+        std::size_t obs_offset_ = 0;
+        std::size_t obs_stride_ = 1;
         Real scale_s_ = Real{0};
         Real far_ratio_ = Real{5};
 
@@ -173,18 +200,43 @@ class GalerkinInteractionEngine {
     void assemble_static_matrices(linalg::DenseMatrix<Real>& alpha_out,
                                   linalg::DenseMatrix<Real>& beta_out) const;
 
+#ifdef LINALG_HAVE_CUDA
+    // Create reusable GPU RWG assembler uploading triangle geometry and 3 quadrature tiers once.
+    // Returns nullptr if CUDA is unavailable, non-manifold >4 bases/tri, or tri_self != tri_near.
+    std::unique_ptr<CudaRwgAssembler> create_cuda_rwg_assembler() const;
+#endif
+
+    // Assemble alpha, beta (and optionally Z = coeff_a * alpha + coeff_b * beta) into a
+    // full N x N buffer, 2D block-cyclic tile, or Out-of-Core column slab.
+    // Uses GPU 3-tier RWG assembly when compiled with USE_CUDA=1 and allow_gpu == true,
+    // followed by CPU wire and wire-surface junction overlay.
+    void assemble_static_target(const MatrixAssemblyTarget& target,
+                                Real* z_out = nullptr,
+                                double coeff_a = 0.0,
+                                double coeff_b = 0.0,
+                                bool allow_gpu = false,
+                                CudaRwgAssembler* reusable_gpu_asm = nullptr,
+                                Real* d_slab_ext = nullptr,
+                                bool combine_z_on_dev = false,
+                                bool* out_z_on_device = nullptr) const;
+
     // Create persistent accelerated triangle-triangle marching state (CPU SIMD or CUDA).
-    std::unique_ptr<TriangleMarchState> create_triangle_march_state(std::size_t max_degree,
-                                                                    bool use_cuda) const;
+    std::unique_ptr<TriangleMarchState> create_triangle_march_state(
+        std::size_t max_degree,
+        bool use_cuda,
+        bool strict_cuda = false) const;
 
     // Evaluate non-triangle (wire-wire, tri-wire, junction) fused retarded history into
-    // hist_a_out, hist_b_out (additive, does not zero outputs).
+    // hist_a_out, hist_b_out (additive, does not zero outputs). Supports optional MPI
+    // observation partitioning via (obs_offset, obs_stride).
     void accumulate_non_tri_history(std::size_t degree_i,
                                     const std::vector<double>& e_hist,
                                     const std::vector<double>& d_hist,
                                     std::size_t hist_stride,
                                     std::vector<double>& hist_a_out,
-                                    std::vector<double>& hist_b_out) const;
+                                    std::vector<double>& hist_b_out,
+                                    std::size_t obs_offset = 0,
+                                    std::size_t obs_stride = 1) const;
 
     // Evaluate fused retarded history vectors at degree i >= 1 [Mei 2011 Eqs. (14)-(17),
     // Dissertation Eqs. (3.19)-(3.24)]:
@@ -196,7 +248,9 @@ class GalerkinInteractionEngine {
                                 const std::vector<double>& d_hist,
                                 std::size_t hist_stride,
                                 std::vector<double>& hist_a_out,
-                                std::vector<double>& hist_b_out) const;
+                                std::vector<double>& hist_b_out,
+                                std::size_t obs_offset = 0,
+                                std::size_t obs_stride = 1) const;
 
     // Direct single-lag matrices A_{mn}^{(k)} and B_{mn}^{(k)} for lag k = i - j >= 1
     // [Eqs. (B.1)-(B.2)], provided for direct Eq. (3.18) cross-validation in tests.
@@ -250,14 +304,22 @@ class GalerkinInteractionEngine {
     bool tri_wire_are_near(std::size_t tri_id, std::size_t wire_id) const noexcept;
     const TriQuadCache& tri_cache_for_tier(int tier, std::size_t tri_id) const noexcept;
 
-    // Static assembly sub-blocks
-    void assemble_tri_tri_static(std::vector<double>& alpha, std::vector<double>& beta) const;
-    void assemble_wire_wire_static(std::vector<double>& alpha, std::vector<double>& beta) const;
-    void assemble_tri_wire_static(std::vector<double>& alpha, std::vector<double>& beta) const;
-    void assemble_junction_tri_static(std::vector<double>& alpha, std::vector<double>& beta) const;
-    void assemble_junction_wire_static(std::vector<double>& alpha, std::vector<double>& beta) const;
-    void assemble_junction_junction_static(std::vector<double>& alpha,
-                                           std::vector<double>& beta) const;
+    // Static assembly sub-blocks (scatter directly into column-major target)
+    void assemble_tri_tri_target(const MatrixAssemblyTarget& target) const;
+    void assemble_wire_wire_target(const MatrixAssemblyTarget& target) const;
+    void assemble_tri_wire_target(const MatrixAssemblyTarget& target) const;
+    void assemble_junction_tri_target(const MatrixAssemblyTarget& target) const;
+    void assemble_junction_wire_target(const MatrixAssemblyTarget& target) const;
+    void assemble_junction_junction_target(const MatrixAssemblyTarget& target) const;
+#ifdef LINALG_HAVE_CUDA
+    bool assemble_tris_gpu_into(const MatrixAssemblyTarget& target,
+                                CudaRwgAssembler& gpu_asm,
+                                Real* d_slab_ext,
+                                bool combine_z_on_dev,
+                                Real c_a,
+                                Real c_b,
+                                bool* out_z_on_device) const;
+#endif
 
     // Single-lag helper (for tests)
     void eval_pair_lag_kernel(double dist_r, std::size_t lag_k, double& g_k) const;

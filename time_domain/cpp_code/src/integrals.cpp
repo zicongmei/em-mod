@@ -1,8 +1,10 @@
 #include "mod_em/integrals.hpp"
+#include "mod_em/assemble_cuda.hpp"
 #include "mod_em/march_cuda.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 namespace mod_em {
@@ -22,6 +24,131 @@ inline double safe_asinh_diff(double s0, double s1, double r0, double r1) noexce
     }
     return 0.0;
 }
+
+inline void target_add(const MatrixAssemblyTarget& t,
+                       std::size_t m,
+                       std::size_t n,
+                       double da,
+                       double db) noexcept {
+    std::size_t idx = 0;
+    if (t.ooc_mode) {
+        if (n < t.col0 || n >= t.col1) return;
+        const std::size_t sn = n - t.col0;
+        if (!t.distributed) {
+            idx = sn * t.n + m;
+        } else {
+            const std::size_t bc = sn / t.nb;
+            if ((bc % t.npcol) != t.mycol) return;
+            const std::size_t lc = (bc / t.npcol) * t.nb + (sn % t.nb);
+            idx = lc * t.n + m;
+        }
+    } else if (!t.distributed) {
+        idx = n * t.n + m;
+    } else {
+        const std::size_t br = m / t.mb;
+        if ((br % t.nprow) != t.myrow) return;
+        const std::size_t bc = n / t.nb;
+        if ((bc % t.npcol) != t.mycol) return;
+        const std::size_t lr = (br / t.nprow) * t.mb + (m % t.mb);
+        const std::size_t lc = (bc / t.npcol) * t.nb + (n % t.nb);
+        idx = lc * t.lld + lr;
+    }
+    const Real rda = static_cast<Real>(da);
+    const Real rdb = static_cast<Real>(db);
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+    t.alpha[idx] += rda;
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+    t.beta[idx] += rdb;
+}
+
+// Atomic symmetric scatter for self-element blocks (m <= n: diagonal added once).
+inline void scatter_sym(const MatrixAssemblyTarget& t,
+                        std::size_t m,
+                        std::size_t n,
+                        double da,
+                        double db) noexcept {
+    target_add(t, m, n, da, db);
+    if (m != n) {
+        target_add(t, n, m, da, db);
+    }
+}
+
+// Atomic symmetric scatter for distinct element pairs (p < q) or distinct sub-domains
+// (e.g., Jsurf <-> Jwire on same junction): when m == n, BOTH (p, q) and (q, p)
+// contribute to diagonal (m, m), so it receives 2*da and 2*db.
+inline void scatter_pair_both(const MatrixAssemblyTarget& t,
+                              std::size_t m,
+                              std::size_t n,
+                              double da,
+                              double db) noexcept {
+    if (m == n) {
+        target_add(t, m, m, 2.0 * da, 2.0 * db);
+    } else {
+        target_add(t, m, n, da, db);
+        target_add(t, n, m, da, db);
+    }
+}
+
+#ifdef LINALG_HAVE_CUDA
+void build_index_maps(const MatrixAssemblyTarget& tgt,
+                      std::vector<std::int32_t>& row_map,
+                      std::vector<std::int32_t>& col_map) {
+    const std::size_t N = tgt.n;
+    row_map.resize(N);
+    col_map.resize(N);
+    if (tgt.ooc_mode) {
+        for (std::size_t m = 0; m < N; ++m) {
+            row_map[m] = static_cast<std::int32_t>(m);
+        }
+        for (std::size_t n = 0; n < N; ++n) {
+            if (n < tgt.col0 || n >= tgt.col1) {
+                col_map[n] = -1;
+            } else {
+                const std::size_t sn = n - tgt.col0;
+                if (!tgt.distributed) {
+                    col_map[n] = static_cast<std::int32_t>(sn);
+                } else {
+                    const std::size_t bc = sn / tgt.nb;
+                    if ((bc % tgt.npcol) != tgt.mycol) {
+                        col_map[n] = -1;
+                    } else {
+                        col_map[n] = static_cast<std::int32_t>(
+                            (bc / tgt.npcol) * tgt.nb + (sn % tgt.nb));
+                    }
+                }
+            }
+        }
+    } else if (!tgt.distributed) {
+        for (std::size_t i = 0; i < N; ++i) {
+            row_map[i] = static_cast<std::int32_t>(i);
+            col_map[i] = static_cast<std::int32_t>(i);
+        }
+    } else {
+        for (std::size_t m = 0; m < N; ++m) {
+            const std::size_t br = m / tgt.mb;
+            if ((br % tgt.nprow) != tgt.myrow) {
+                row_map[m] = -1;
+            } else {
+                row_map[m] = static_cast<std::int32_t>(
+                    (br / tgt.nprow) * tgt.mb + (m % tgt.mb));
+            }
+        }
+        for (std::size_t n = 0; n < N; ++n) {
+            const std::size_t bc = n / tgt.nb;
+            if ((bc % tgt.npcol) != tgt.mycol) {
+                col_map[n] = -1;
+            } else {
+                col_map[n] = static_cast<std::int32_t>(
+                    (bc / tgt.npcol) * tgt.nb + (n % tgt.nb));
+            }
+        }
+    }
+}
+#endif
 
 }  // namespace
 
@@ -292,36 +419,302 @@ bool GalerkinInteractionEngine::tri_wire_are_near(std::size_t tri_id,
 // Static instantaneous matrices alpha and beta [Eqs. (3.13a)-(3.13b), App. B]
 // ----------------------------------------------------------------------------
 
+#ifdef LINALG_HAVE_CUDA
+std::unique_ptr<CudaRwgAssembler> GalerkinInteractionEngine::create_cuda_rwg_assembler() const {
+    const std::size_t nt = space_.mesh().num_triangles();
+    if (nt == 0 || space_.num_rwg() == 0 || opts_.tri_self_points != opts_.tri_near_points) {
+        return nullptr;
+    }
+
+    const std::array<const std::vector<TriQuadCache>*, 3> caches = {
+        &tri_near_cache_, &tri_mid_cache_, &tri_far_cache_};
+    std::array<std::vector<Real>, 3> px, py, pz, aw;
+    std::array<CudaRwgAssembler::TriTierDesc, 3> tdesc;
+
+    for (int t = 0; t < 3; ++t) {
+        const auto& tc = *caches[t];
+        const int nq = static_cast<int>(tc[0].pts.size());
+        const std::size_t tot = nt * static_cast<std::size_t>(nq);
+        px[t].resize(tot);
+        py[t].resize(tot);
+        pz[t].resize(tot);
+        aw[t].resize(tot);
+        for (std::size_t p = 0; p < nt; ++p) {
+            const std::size_t base = p * static_cast<std::size_t>(nq);
+            for (int a = 0; a < nq; ++a) {
+                const std::size_t idx = base + static_cast<std::size_t>(a);
+                px[t][idx] = static_cast<Real>(tc[p].pts[a].x);
+                py[t][idx] = static_cast<Real>(tc[p].pts[a].y);
+                pz[t][idx] = static_cast<Real>(tc[p].pts[a].z);
+                aw[t][idx] = static_cast<Real>(tc[p].w_area[a]);
+            }
+        }
+        tdesc[t].n_pts = nq;
+        tdesc[t].px = px[t].data();
+        tdesc[t].py = py[t].data();
+        tdesc[t].pz = pz[t].data();
+        tdesc[t].aw = aw[t].data();
+    }
+
+    return CudaRwgAssembler::try_create(
+        space_, tdesc,
+        static_cast<Real>(opts_.near_distance_ratio),
+        static_cast<Real>(opts_.mid_distance_ratio));
+}
+
+bool GalerkinInteractionEngine::assemble_tris_gpu_into(const MatrixAssemblyTarget& tgt,
+                                                       CudaRwgAssembler& gpu_asm,
+                                                       Real* d_slab_ext,
+                                                       bool combine_z_on_dev,
+                                                       Real c_a,
+                                                       Real c_b,
+                                                       bool* out_z_on_device) const {
+    if (out_z_on_device) *out_z_on_device = false;
+    const std::size_t N = tgt.n;
+    const std::size_t nt = space_.mesh().num_triangles();
+    const std::size_t lld_eff = (tgt.ooc_mode || tgt.distributed) ? tgt.lld : tgt.n;
+    const std::size_t loc_n_eff = (tgt.ooc_mode || tgt.distributed) ? tgt.loc_n : tgt.n;
+    if (lld_eff == 0 || loc_n_eff == 0) {
+        if (out_z_on_device && d_slab_ext && combine_z_on_dev) {
+            *out_z_on_device = true;
+        }
+        return true;
+    }
+
+    std::vector<std::int32_t> row_map, col_map;
+    build_index_maps(tgt, row_map, col_map);
+
+    std::vector<std::uint32_t> r_list;
+    r_list.reserve(nt);
+    for (std::size_t p = 0; p < nt; ++p) {
+        const auto& rwgs = space_.rwgs_on_triangle(p);
+        for (const auto& ref : rwgs) {
+            if (row_map[ref.basis_id] >= 0) {
+                r_list.push_back(static_cast<std::uint32_t>(p));
+                break;
+            }
+        }
+    }
+
+    const Real kappa =
+        static_cast<Real>(0.5 * temporal_.scale_s() / physics::kSpeedOfLight);
+
+    bool ok = true;
+    bool done_direct = false;
+    if (d_slab_ext != nullptr) {
+        std::vector<std::uint32_t> c_list;
+        c_list.reserve(nt);
+        for (std::size_t q = 0; q < nt; ++q) {
+            const auto& rwgs = space_.rwgs_on_triangle(q);
+            for (const auto& ref : rwgs) {
+                if (col_map[ref.basis_id] >= 0) {
+                    c_list.push_back(static_cast<std::uint32_t>(q));
+                    break;
+                }
+            }
+        }
+        ok = gpu_asm.assemble_ooc_direct(
+            kappa, lld_eff, loc_n_eff, row_map.data(), col_map.data(),
+            r_list.data(), r_list.size(), c_list.data(), c_list.size(),
+            d_slab_ext, tgt.alpha, tgt.beta, combine_z_on_dev, c_a, c_b,
+            done_direct);
+        if (ok && done_direct && out_z_on_device && combine_z_on_dev) {
+            *out_z_on_device = true;
+        }
+    }
+
+    if (ok && !done_direct) {
+        const std::size_t free_vram = CudaRwgAssembler::free_vram_bytes();
+        const std::size_t bytes_per_col = 2u * lld_eff * sizeof(Real);
+        const std::size_t avail =
+            static_cast<std::size_t>(0.55 * static_cast<double>(free_vram));
+        std::size_t strip_cols = (bytes_per_col > 0) ? (avail / bytes_per_col) : 0;
+        if (strip_cols > loc_n_eff) strip_cols = loc_n_eff;
+        if (strip_cols == 0) {
+            return false;
+        }
+
+        if (!tgt.ooc_mode && !tgt.distributed && strip_cols == loc_n_eff) {
+            // Single-node full N x N in 1 pass: upper-triangle symmetry = 2x faster
+            ok = gpu_asm.assemble_tris(
+                kappa, lld_eff, loc_n_eff, row_map.data(), col_map.data(),
+                r_list.data(), r_list.size(), r_list.data(), r_list.size(),
+                true, nullptr, nullptr, tgt.alpha, tgt.beta);
+        } else {
+            std::vector<std::int32_t> strip_col_map(N, -1);
+            std::vector<std::uint32_t> c_list;
+            c_list.reserve(nt);
+            for (std::size_t sc0 = 0; sc0 < loc_n_eff && ok; sc0 += strip_cols) {
+                const std::size_t sc_w =
+                    (sc0 + strip_cols <= loc_n_eff) ? strip_cols : (loc_n_eff - sc0);
+                const std::size_t sc1 = sc0 + sc_w;
+                for (std::size_t n = 0; n < N; ++n) {
+                    const std::int32_t lc = col_map[n];
+                    if (lc >= 0 && static_cast<std::size_t>(lc) >= sc0 &&
+                        static_cast<std::size_t>(lc) < sc1) {
+                        strip_col_map[n] =
+                            static_cast<std::int32_t>(static_cast<std::size_t>(lc) - sc0);
+                    } else {
+                        strip_col_map[n] = -1;
+                    }
+                }
+                c_list.clear();
+                for (std::size_t q = 0; q < nt; ++q) {
+                    const auto& rwgs = space_.rwgs_on_triangle(q);
+                    for (const auto& ref : rwgs) {
+                        if (strip_col_map[ref.basis_id] >= 0) {
+                            c_list.push_back(static_cast<std::uint32_t>(q));
+                            break;
+                        }
+                    }
+                }
+                ok = gpu_asm.assemble_tris(
+                    kappa, lld_eff, sc_w, row_map.data(), strip_col_map.data(),
+                    r_list.data(), r_list.size(), c_list.data(), c_list.size(),
+                    false, nullptr, nullptr,
+                    tgt.alpha + sc0 * lld_eff, tgt.beta + sc0 * lld_eff);
+            }
+        }
+    }
+
+    return ok;
+}
+#endif
+
+void GalerkinInteractionEngine::assemble_static_target(const MatrixAssemblyTarget& target,
+                                                       Real* z_out,
+                                                       double coeff_a,
+                                                       double coeff_b,
+                                                       bool allow_gpu,
+                                                       CudaRwgAssembler* reusable_gpu_asm,
+                                                       Real* d_slab_ext,
+                                                       bool combine_z_on_dev,
+                                                       bool* out_z_on_device) const {
+    if (out_z_on_device) *out_z_on_device = false;
+
+    const auto& mesh = space_.mesh();
+    const std::size_t loc_elems =
+        (target.ooc_mode || target.distributed) ? (target.lld * target.loc_n)
+                                                : (target.n * target.n);
+    if (loc_elems == 0) {
+        if (out_z_on_device && d_slab_ext && combine_z_on_dev &&
+            mesh.num_wires() == 0 && space_.num_junction() == 0) {
+            *out_z_on_device = true;
+        }
+        return;
+    }
+    if (!target.alpha || !target.beta) {
+        throw std::invalid_argument("assemble_static_target requires non-null alpha and beta");
+    }
+
+    bool gpu_tris_done = false;
+#ifdef LINALG_HAVE_CUDA
+    if (mesh.num_triangles() > 0 && space_.num_rwg() > 0 &&
+        opts_.tri_self_points == opts_.tri_near_points &&
+        (allow_gpu || reusable_gpu_asm != nullptr)) {
+        CudaRwgAssembler* gpu_asm = reusable_gpu_asm;
+        std::unique_ptr<CudaRwgAssembler> owned_gpu;
+        if (!gpu_asm) {
+            owned_gpu = create_cuda_rwg_assembler();
+            gpu_asm = owned_gpu.get();
+        }
+        if (gpu_asm) {
+            const bool pure_tri = (mesh.num_wires() == 0 && space_.num_junction() == 0);
+            gpu_tris_done = assemble_tris_gpu_into(
+                target, *gpu_asm, d_slab_ext,
+                combine_z_on_dev && pure_tri,
+                static_cast<Real>(coeff_a), static_cast<Real>(coeff_b),
+                out_z_on_device);
+        }
+    }
+#else
+    (void)allow_gpu;
+    (void)reusable_gpu_asm;
+    (void)d_slab_ext;
+    (void)combine_z_on_dev;
+#endif
+
+    if (!gpu_tris_done) {
+        std::memset(target.alpha, 0, loc_elems * sizeof(Real));
+        std::memset(target.beta, 0, loc_elems * sizeof(Real));
+        assemble_tri_tri_target(target);
+    }
+
+    // CPU wire + wire-surface junction overlay (runs in both GPU and CPU modes)
+    assemble_wire_wire_target(target);
+    assemble_tri_wire_target(target);
+    assemble_junction_tri_target(target);
+    assemble_junction_wire_target(target);
+    assemble_junction_junction_target(target);
+
+    if (z_out && loc_elems > 0) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (loc_elems >= 4096)
+#endif
+        for (std::size_t idx = 0; idx < loc_elems; ++idx) {
+            z_out[idx] = static_cast<Real>(
+                coeff_a * static_cast<double>(target.alpha[idx]) +
+                coeff_b * static_cast<double>(target.beta[idx]));
+        }
+    }
+}
+
 void GalerkinInteractionEngine::assemble_static_matrices(linalg::DenseMatrix<Real>& alpha_out,
                                                          linalg::DenseMatrix<Real>& beta_out) const {
     const std::size_t n = space_.size();
-    std::vector<double> alpha_acc(n * n, 0.0);
-    std::vector<double> beta_acc(n * n, 0.0);
-
-    assemble_tri_tri_static(alpha_acc, beta_acc);
-    assemble_wire_wire_static(alpha_acc, beta_acc);
-    assemble_tri_wire_static(alpha_acc, beta_acc);
-    assemble_junction_tri_static(alpha_acc, beta_acc);
-    assemble_junction_wire_static(alpha_acc, beta_acc);
-    assemble_junction_junction_static(alpha_acc, beta_acc);
-
     alpha_out.resize(n, n, Real{0});
     beta_out.resize(n, n, Real{0});
-    for (std::size_t m = 0; m < n; ++m) {
-        for (std::size_t k = 0; k < n; ++k) {
-            alpha_out(m, k) = static_cast<Real>(alpha_acc[m * n + k]);
-            beta_out(m, k) = static_cast<Real>(beta_acc[m * n + k]);
-        }
-    }
+
+    MatrixAssemblyTarget tgt;
+    tgt.alpha = alpha_out.data();
+    tgt.beta = beta_out.data();
+    tgt.n = n;
+    tgt.lld = n;
+    tgt.loc_n = n;
+
+    assemble_static_target(tgt, nullptr, 0.0, 0.0, false);
     alpha_out.symmetrize();
     beta_out.symmetrize();
 }
 
-void GalerkinInteractionEngine::assemble_tri_tri_static(std::vector<double>& alpha,
-                                                        std::vector<double>& beta) const {
+void GalerkinInteractionEngine::assemble_tri_tri_target(const MatrixAssemblyTarget& target) const {
     const auto& mesh = space_.mesh();
     const std::size_t nt = mesh.num_triangles();
-    const std::size_t n = space_.size();
+    if (nt == 0 || space_.num_rwg() == 0) return;
+
+    const bool use_tri_filter = (target.ooc_mode || target.distributed);
+    std::vector<std::uint8_t> tri_r_act, tri_c_act;
+    if (use_tri_filter) {
+        tri_r_act.assign(nt, 0u);
+        tri_c_act.assign(nt, 0u);
+        for (std::size_t p = 0; p < nt; ++p) {
+            const auto& rwgs_p = space_.rwgs_on_triangle(p);
+            if (rwgs_p.empty()) continue;
+            if (target.ooc_mode) {
+                tri_r_act[p] = 1u;
+                for (const auto& ref : rwgs_p) {
+                    const std::size_t m = ref.basis_id;
+                    if (m < target.col0 || m >= target.col1) continue;
+                    const std::size_t sn = m - target.col0;
+                    if (!target.distributed ||
+                        ((sn / target.nb) % target.npcol) == target.mycol) {
+                        tri_c_act[p] = 1u;
+                        break;
+                    }
+                }
+            } else {
+                for (const auto& ref : rwgs_p) {
+                    const std::size_t m = ref.basis_id;
+                    if (((m / target.mb) % target.nprow) == target.myrow) {
+                        tri_r_act[p] = 1u;
+                    }
+                    if (((m / target.nb) % target.npcol) == target.mycol) {
+                        tri_c_act[p] = 1u;
+                    }
+                }
+            }
+        }
+    }
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 4) if (nt >= 8)
@@ -329,10 +722,16 @@ void GalerkinInteractionEngine::assemble_tri_tri_static(std::vector<double>& alp
     for (std::size_t p = 0; p < nt; ++p) {
         const auto& rwgs_p = space_.rwgs_on_triangle(p);
         if (rwgs_p.empty()) continue;
+        if (use_tri_filter && !tri_r_act[p] && !tri_c_act[p]) continue;
 
         for (std::size_t q = p; q < nt; ++q) {
             const auto& rwgs_q = space_.rwgs_on_triangle(q);
             if (rwgs_q.empty()) continue;
+            if (use_tri_filter) {
+                const bool want_pq = (tri_r_act[p] != 0u && tri_c_act[q] != 0u);
+                const bool want_qp = (p != q) && (tri_r_act[q] != 0u && tri_c_act[p] != 0u);
+                if (!want_pq && !want_qp) continue;
+            }
 
             const int tier = classify_tri_pair(p, q);
             const bool near = (tier == 0);
@@ -340,13 +739,33 @@ void GalerkinInteractionEngine::assemble_tri_tri_static(std::vector<double>& alp
             const auto& cache_q = (p == q) ? tri_self_cache_[q] : tri_cache_for_tier(tier, q);
             const auto& tri_q = mesh.triangles()[q];
 
-            double local_a[3][3] = {{0.0}};
-            double local_b[3][3] = {{0.0}};
+            const std::size_t np_b = rwgs_p.size();
+            const std::size_t nq_b = rwgs_q.size();
+            const std::size_t max_sz = np_b * nq_b;
+            double stack_a[16] = {0.0};
+            double stack_b[16] = {0.0};
+            std::vector<double> heap_a, heap_b;
+            double* loc_a = stack_a;
+            double* loc_b = stack_b;
+            if (max_sz > 16) {
+                heap_a.assign(max_sz, 0.0);
+                heap_b.assign(max_sz, 0.0);
+                loc_a = heap_a.data();
+                loc_b = heap_b.data();
+            }
 
             if (near) {
                 // Exact Appendix B singularity extraction:
                 //   exp(-sR/(2c)) / (4 pi R) = 1 / (4 pi R) [Wilton analytic]
                 //                            + (exp(-sR/(2c)) - 1) / (4 pi R) [smooth quadrature]
+                Vec3 stack_rem[4];
+                std::vector<Vec3> heap_rem;
+                Vec3* vec_rem = stack_rem;
+                if (nq_b > 4) {
+                    heap_rem.resize(nq_b);
+                    vec_rem = heap_rem.data();
+                }
+
                 for (std::size_t a = 0; a < cache_p.pts.size(); ++a) {
                     const Vec3& r_obs = cache_p.pts[a];
                     const double wp = cache_p.w_area[a];
@@ -354,31 +773,29 @@ void GalerkinInteractionEngine::assemble_tri_tri_static(std::vector<double>& alp
 
                     // Smooth Yukawa remainder integrated numerically over tri_q
                     double b_rem = 0.0;
-                    Vec3 vec_rem[3];
+                    for (std::size_t iq = 0; iq < nq_b; ++iq) vec_rem[iq] = Vec3(0.0, 0.0, 0.0);
                     for (std::size_t b = 0; b < cache_q.pts.size(); ++b) {
                         const Vec3& r_src = cache_q.pts[b];
                         const double wq = cache_q.w_area[b];
                         const double g_smooth = temporal_.eval_yukawa_smooth(r_obs.distance_to(r_src));
                         const double gw = g_smooth * wq;
                         b_rem += gw;
-                        for (std::size_t iq = 0; iq < rwgs_q.size(); ++iq) {
+                        for (std::size_t iq = 0; iq < nq_b; ++iq) {
                             const auto& rq = space_.as_rwg(rwgs_q[iq].basis_id);
                             vec_rem[iq] += rq.eval(r_src, rwgs_q[iq].is_plus) * gw;
                         }
                     }
 
                     const double scalar_inner = wilton.scalar_1_over_r * physics::kInvFourPi + b_rem;
-                    for (std::size_t ip = 0; ip < rwgs_p.size(); ++ip) {
+                    for (std::size_t ip = 0; ip < np_b; ++ip) {
                         const auto& rp = space_.as_rwg(rwgs_p[ip].basis_id);
                         const Vec3 fm = rp.eval(r_obs, rwgs_p[ip].is_plus);
                         const double dm = rp.divergence(rwgs_p[ip].is_plus);
 
-                        for (std::size_t iq = 0; iq < rwgs_q.size(); ++iq) {
+                        for (std::size_t iq = 0; iq < nq_b; ++iq) {
                             const auto& rq = space_.as_rwg(rwgs_q[iq].basis_id);
                             const double dn = rq.divergence(rwgs_q[iq].is_plus);
-                            const double scale_q =
-                                rwgs_q[iq].is_plus ? (+rq.edge_length() / (2.0 * tri_q.area()))
-                                                   : (-rq.edge_length() / (2.0 * tri_q.area()));
+                            const double scale_q = rq.scale(rwgs_q[iq].is_plus);
                             const Vec3 linear_int =
                                 wilton.vector_rho_over_r +
                                 (wilton.r_proj - rq.free_vertex(rwgs_q[iq].is_plus)) *
@@ -386,8 +803,8 @@ void GalerkinInteractionEngine::assemble_tri_tri_static(std::vector<double>& alp
                             const Vec3 inner_vec =
                                 linear_int * (scale_q * physics::kInvFourPi) + vec_rem[iq];
 
-                            local_a[ip][iq] += wp * dot(fm, inner_vec);
-                            local_b[ip][iq] += wp * dm * dn * scalar_inner;
+                            loc_a[ip * nq_b + iq] += wp * dot(fm, inner_vec);
+                            loc_b[ip * nq_b + iq] += wp * dm * dn * scalar_inner;
                         }
                     }
                 }
@@ -401,47 +818,39 @@ void GalerkinInteractionEngine::assemble_tri_tri_static(std::vector<double>& alp
                         const double w_pq = wp * cache_q.w_area[b] *
                                             temporal_.eval_instantaneous_kernel(
                                                 r_obs.distance_to(r_src));
-                        for (std::size_t ip = 0; ip < rwgs_p.size(); ++ip) {
+                        for (std::size_t ip = 0; ip < np_b; ++ip) {
                             const auto& rp = space_.as_rwg(rwgs_p[ip].basis_id);
                             const Vec3 fm = rp.eval(r_obs, rwgs_p[ip].is_plus);
                             const double dm = rp.divergence(rwgs_p[ip].is_plus);
-                            for (std::size_t iq = 0; iq < rwgs_q.size(); ++iq) {
+                            for (std::size_t iq = 0; iq < nq_b; ++iq) {
                                 const auto& rq = space_.as_rwg(rwgs_q[iq].basis_id);
                                 const Vec3 fn = rq.eval(r_src, rwgs_q[iq].is_plus);
                                 const double dn = rq.divergence(rwgs_q[iq].is_plus);
-                                local_a[ip][iq] += w_pq * dot(fm, fn);
-                                local_b[ip][iq] += w_pq * dm * dn;
+                                loc_a[ip * nq_b + iq] += w_pq * dot(fm, fn);
+                                loc_b[ip * nq_b + iq] += w_pq * dm * dn;
                             }
                         }
                     }
                 }
             }
 
-            // Scatter into global symmetric matrices (note: when p < q and m == n, both
-            // (p, q) and (q, p) contribute to diagonal (m, m), handled cleanly by two updates).
-            for (std::size_t ip = 0; ip < rwgs_p.size(); ++ip) {
-                const std::size_t m = rwgs_p[ip].basis_id;
-                for (std::size_t iq = 0; iq < rwgs_q.size(); ++iq) {
-                    const std::size_t k = rwgs_q[iq].basis_id;
-                    const double va = local_a[ip][iq];
-                    const double vb = local_b[ip][iq];
-#ifdef _OPENMP
-#pragma omp atomic
-#endif
-                    alpha[m * n + k] += va;
-#ifdef _OPENMP
-#pragma omp atomic
-#endif
-                    beta[m * n + k] += vb;
-                    if (p != q) {
-#ifdef _OPENMP
-#pragma omp atomic
-#endif
-                        alpha[k * n + m] += va;
-#ifdef _OPENMP
-#pragma omp atomic
-#endif
-                        beta[k * n + m] += vb;
+            if (p == q) {
+                for (std::size_t ip = 0; ip < np_b; ++ip) {
+                    const std::size_t m = rwgs_p[ip].basis_id;
+                    for (std::size_t iq = ip; iq < nq_b; ++iq) {
+                        const std::size_t k = rwgs_q[iq].basis_id;
+                        const double va = 0.5 * (loc_a[ip * nq_b + iq] + loc_a[iq * nq_b + ip]);
+                        const double vb = 0.5 * (loc_b[ip * nq_b + iq] + loc_b[iq * nq_b + ip]);
+                        scatter_sym(target, m, k, va, vb);
+                    }
+                }
+            } else {
+                for (std::size_t ip = 0; ip < np_b; ++ip) {
+                    const std::size_t m = rwgs_p[ip].basis_id;
+                    for (std::size_t iq = 0; iq < nq_b; ++iq) {
+                        const std::size_t k = rwgs_q[iq].basis_id;
+                        scatter_pair_both(target, m, k,
+                                          loc_a[ip * nq_b + iq], loc_b[ip * nq_b + iq]);
                     }
                 }
             }
@@ -449,11 +858,10 @@ void GalerkinInteractionEngine::assemble_tri_tri_static(std::vector<double>& alp
     }
 }
 
-void GalerkinInteractionEngine::assemble_wire_wire_static(std::vector<double>& alpha,
-                                                          std::vector<double>& beta) const {
+void GalerkinInteractionEngine::assemble_wire_wire_target(const MatrixAssemblyTarget& target) const {
     const auto& mesh = space_.mesh();
     const std::size_t nw = mesh.num_wires();
-    const std::size_t n = space_.size();
+    if (nw == 0) return;
 
     auto eval_wire_ref = [&](const BasisSpace::WireBasisRef& ref, const Vec3& r,
                              Vec3& f_val, double& div_val) {
@@ -468,6 +876,9 @@ void GalerkinInteractionEngine::assemble_wire_wire_static(std::vector<double>& a
         }
     };
 
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) if (nw >= 8)
+#endif
     for (std::size_t p = 0; p < nw; ++p) {
         const auto& refs_p = space_.bases_on_wire(p);
         if (refs_p.empty()) continue;
@@ -487,7 +898,6 @@ void GalerkinInteractionEngine::assemble_wire_wire_static(std::vector<double>& a
                                                         wq_seg.radius() * wq_seg.radius()));
             const double a_sq = a_eff * a_eff;
 
-            // Precompute linear endpoints f_q(xi=0) and f_q(xi=1) for analytical 1/R_a integration
             std::vector<Vec3> fq0(refs_q.size()), fq1(refs_q.size());
             std::vector<double> dq(refs_q.size());
             for (std::size_t iq = 0; iq < refs_q.size(); ++iq) {
@@ -558,17 +968,26 @@ void GalerkinInteractionEngine::assemble_wire_wire_static(std::vector<double>& a
                 }
             }
 
-            for (std::size_t ip = 0; ip < refs_p.size(); ++ip) {
-                const std::size_t m = refs_p[ip].basis_id;
-                for (std::size_t iq = 0; iq < refs_q.size(); ++iq) {
-                    const std::size_t k = refs_q[iq].basis_id;
-                    const double va = loc_a[ip * refs_q.size() + iq];
-                    const double vb = loc_b[ip * refs_q.size() + iq];
-                    alpha[m * n + k] += va;
-                    beta[m * n + k] += vb;
-                    if (p != q) {
-                        alpha[k * n + m] += va;
-                        beta[k * n + m] += vb;
+            if (p == q) {
+                for (std::size_t ip = 0; ip < refs_p.size(); ++ip) {
+                    const std::size_t m = refs_p[ip].basis_id;
+                    for (std::size_t iq = ip; iq < refs_q.size(); ++iq) {
+                        const std::size_t k = refs_q[iq].basis_id;
+                        const double va =
+                            0.5 * (loc_a[ip * refs_q.size() + iq] + loc_a[iq * refs_q.size() + ip]);
+                        const double vb =
+                            0.5 * (loc_b[ip * refs_q.size() + iq] + loc_b[iq * refs_q.size() + ip]);
+                        scatter_sym(target, m, k, va, vb);
+                    }
+                }
+            } else {
+                for (std::size_t ip = 0; ip < refs_p.size(); ++ip) {
+                    const std::size_t m = refs_p[ip].basis_id;
+                    for (std::size_t iq = 0; iq < refs_q.size(); ++iq) {
+                        const std::size_t k = refs_q[iq].basis_id;
+                        scatter_pair_both(target, m, k,
+                                          loc_a[ip * refs_q.size() + iq],
+                                          loc_b[ip * refs_q.size() + iq]);
                     }
                 }
             }
@@ -576,12 +995,10 @@ void GalerkinInteractionEngine::assemble_wire_wire_static(std::vector<double>& a
     }
 }
 
-void GalerkinInteractionEngine::assemble_tri_wire_static(std::vector<double>& alpha,
-                                                         std::vector<double>& beta) const {
+void GalerkinInteractionEngine::assemble_tri_wire_target(const MatrixAssemblyTarget& target) const {
     const auto& mesh = space_.mesh();
     const std::size_t nt = mesh.num_triangles();
     const std::size_t nw = mesh.num_wires();
-    const std::size_t n = space_.size();
     if (nt == 0 || nw == 0) return;
 
     auto eval_wire_ref = [&](const BasisSpace::WireBasisRef& ref, const Vec3& r,
@@ -597,6 +1014,9 @@ void GalerkinInteractionEngine::assemble_tri_wire_static(std::vector<double>& al
         }
     };
 
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) if (nt >= 8)
+#endif
     for (std::size_t t = 0; t < nt; ++t) {
         const auto& rwgs = space_.rwgs_on_triangle(t);
         if (rwgs.empty()) continue;
@@ -685,24 +1105,20 @@ void GalerkinInteractionEngine::assemble_tri_wire_static(std::vector<double>& al
                 const std::size_t m = rwgs[it].basis_id;
                 for (std::size_t iw = 0; iw < wrefs.size(); ++iw) {
                     const std::size_t k = wrefs[iw].basis_id;
-                    const double va = loc_a[it * wrefs.size() + iw];
-                    const double vb = loc_b[it * wrefs.size() + iw];
-                    alpha[m * n + k] += va;
-                    beta[m * n + k] += vb;
-                    alpha[k * n + m] += va;
-                    beta[k * n + m] += vb;
+                    scatter_sym(target, m, k,
+                                loc_a[it * wrefs.size() + iw],
+                                loc_b[it * wrefs.size() + iw]);
                 }
             }
         }
     }
 }
 
-void GalerkinInteractionEngine::assemble_junction_tri_static(std::vector<double>& alpha,
-                                                             std::vector<double>& beta) const {
+void GalerkinInteractionEngine::assemble_junction_tri_target(
+    const MatrixAssemblyTarget& target) const {
     const auto& mesh = space_.mesh();
     const auto& jids = space_.junction_ids();
     const std::size_t nt = mesh.num_triangles();
-    const std::size_t n = space_.size();
     if (jids.empty() || nt == 0) return;
 
     for (std::size_t ji = 0; ji < jids.size(); ++ji) {
@@ -710,12 +1126,14 @@ void GalerkinInteractionEngine::assemble_junction_tri_static(std::vector<double>
         const auto& junc = space_.as_junction(j_basis);
         const auto& jsamples = junction_fan_cache_[ji];
 
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) if (nt >= 8)
+#endif
         for (std::size_t t = 0; t < nt; ++t) {
             const auto& rwgs = space_.rwgs_on_triangle(t);
             if (rwgs.empty()) continue;
 
             const auto& tri_q = mesh.triangles()[t];
-            // Check whether triangle t is part of or close to the junction fan.
             bool near = false;
             for (const auto& ft : junc.fan()) {
                 if (ft.tri_id == t || triangles_are_near(ft.tri_id, t)) {
@@ -725,21 +1143,22 @@ void GalerkinInteractionEngine::assemble_junction_tri_static(std::vector<double>
             }
             const auto& cq = near ? tri_near_cache_[t] : tri_far_cache_[t];
 
-            double loc_a[3] = {0.0, 0.0, 0.0};
-            double loc_b[3] = {0.0, 0.0, 0.0};
+            const std::size_t nq_b = rwgs.size();
+            std::vector<double> loc_a(nq_b, 0.0);
+            std::vector<double> loc_b(nq_b, 0.0);
 
             if (near) {
-                // Analytical Wilton 1/R on target triangle + smooth Yukawa remainder
+                std::vector<Vec3> vec_rem(nq_b);
                 for (const auto& js : jsamples) {
                     const auto wilton = WiltonTriangleKernel::integrate(js.pos, tri_q);
                     double b_rem = 0.0;
-                    Vec3 vec_rem[3];
+                    std::fill(vec_rem.begin(), vec_rem.end(), Vec3(0.0, 0.0, 0.0));
                     for (std::size_t b = 0; b < cq.pts.size(); ++b) {
                         const double gw =
                             temporal_.eval_yukawa_smooth(js.pos.distance_to(cq.pts[b])) *
                             cq.w_area[b];
                         b_rem += gw;
-                        for (std::size_t ir = 0; ir < rwgs.size(); ++ir) {
+                        for (std::size_t ir = 0; ir < nq_b; ++ir) {
                             const auto& rq = space_.as_rwg(rwgs[ir].basis_id);
                             vec_rem[ir] += rq.eval(cq.pts[b], rwgs[ir].is_plus) * gw;
                         }
@@ -747,11 +1166,9 @@ void GalerkinInteractionEngine::assemble_junction_tri_static(std::vector<double>
 
                     const double inner_scalar =
                         wilton.scalar_1_over_r * physics::kInvFourPi + b_rem;
-                    for (std::size_t ir = 0; ir < rwgs.size(); ++ir) {
+                    for (std::size_t ir = 0; ir < nq_b; ++ir) {
                         const auto& rq = space_.as_rwg(rwgs[ir].basis_id);
-                        const double scale_q =
-                            rwgs[ir].is_plus ? (+rq.edge_length() / (2.0 * tri_q.area()))
-                                             : (-rq.edge_length() / (2.0 * tri_q.area()));
+                        const double scale_q = rq.scale(rwgs[ir].is_plus);
                         const Vec3 lin_int =
                             wilton.vector_rho_over_r +
                             (wilton.r_proj - rq.free_vertex(rwgs[ir].is_plus)) *
@@ -769,7 +1186,7 @@ void GalerkinInteractionEngine::assemble_junction_tri_static(std::vector<double>
                         const double gw =
                             temporal_.eval_instantaneous_kernel(js.pos.distance_to(cq.pts[b])) *
                             cq.w_area[b];
-                        for (std::size_t ir = 0; ir < rwgs.size(); ++ir) {
+                        for (std::size_t ir = 0; ir < nq_b; ++ir) {
                             const auto& rq = space_.as_rwg(rwgs[ir].basis_id);
                             loc_a[ir] += dot(js.f_dS, rq.eval(cq.pts[b], rwgs[ir].is_plus)) * gw;
                             loc_b[ir] += js.div_dS * rq.divergence(rwgs[ir].is_plus) * gw;
@@ -778,23 +1195,19 @@ void GalerkinInteractionEngine::assemble_junction_tri_static(std::vector<double>
                 }
             }
 
-            for (std::size_t ir = 0; ir < rwgs.size(); ++ir) {
+            for (std::size_t ir = 0; ir < nq_b; ++ir) {
                 const std::size_t k = rwgs[ir].basis_id;
-                alpha[j_basis * n + k] += loc_a[ir];
-                beta[j_basis * n + k] += loc_b[ir];
-                alpha[k * n + j_basis] += loc_a[ir];
-                beta[k * n + j_basis] += loc_b[ir];
+                scatter_sym(target, j_basis, k, loc_a[ir], loc_b[ir]);
             }
         }
     }
 }
 
-void GalerkinInteractionEngine::assemble_junction_wire_static(std::vector<double>& alpha,
-                                                              std::vector<double>& beta) const {
+void GalerkinInteractionEngine::assemble_junction_wire_target(
+    const MatrixAssemblyTarget& target) const {
     const auto& mesh = space_.mesh();
     const auto& jids = space_.junction_ids();
     const std::size_t nw = mesh.num_wires();
-    const std::size_t n = space_.size();
     if (jids.empty() || nw == 0) return;
 
     auto eval_wire_ref = [&](const BasisSpace::WireBasisRef& ref, const Vec3& r,
@@ -833,8 +1246,6 @@ void GalerkinInteractionEngine::assemble_junction_wire_static(std::vector<double
             std::vector<double> loc_a(wrefs.size(), 0.0);
             std::vector<double> loc_b(wrefs.size(), 0.0);
 
-            // Always use exact analytical thin-wire 1/R_a integration + smooth Yukawa remainder
-            // so attached wires meeting right at v_J are resolved cleanly.
             for (const auto& js : jsamples) {
                 const auto line = ThinWireKernel::integrate(
                     js.pos, wseg.start_point(), wseg.end_point(), a_w);
@@ -863,22 +1274,17 @@ void GalerkinInteractionEngine::assemble_junction_wire_static(std::vector<double
 
             for (std::size_t iw = 0; iw < wrefs.size(); ++iw) {
                 const std::size_t k = wrefs[iw].basis_id;
-                // Note: if k == j_basis (wire half-segment of the SAME junction!),
-                // both (Jsurf, Jwire) and (Jwire, Jsurf) contribute to diagonal (j_basis, j_basis)!
-                alpha[j_basis * n + k] += loc_a[iw];
-                beta[j_basis * n + k] += loc_b[iw];
-                alpha[k * n + j_basis] += loc_a[iw];
-                beta[k * n + j_basis] += loc_b[iw];
+                // When k == j_basis, BOTH <f_J^surf, f_J^wire> and <f_J^wire, f_J^surf>
+                // contribute to diagonal (j_basis, j_basis)!
+                scatter_pair_both(target, j_basis, k, loc_a[iw], loc_b[iw]);
             }
         }
     }
 }
 
-void GalerkinInteractionEngine::assemble_junction_junction_static(
-    std::vector<double>& alpha,
-    std::vector<double>& beta) const {
+void GalerkinInteractionEngine::assemble_junction_junction_target(
+    const MatrixAssemblyTarget& target) const {
     const auto& jids = space_.junction_ids();
-    const std::size_t n = space_.size();
     if (jids.empty()) return;
 
     for (std::size_t p = 0; p < jids.size(); ++p) {
@@ -893,11 +1299,6 @@ void GalerkinInteractionEngine::assemble_junction_junction_static(
             double vb = 0.0;
 
             if (junc_p.vertex_id() == junc_q.vertex_id()) {
-                // Coincident attachment vertex (including self-interaction p == q):
-                // Evaluate static 1/R analytically along every source Duffy ray s2 in [0, 1],
-                // with quadratic split-angle grading around t2 = t1 on identical fan triangles
-                // (k1 == k2) to eliminate the logarithmic ln|t2 - t1| singularity, plus
-                // smooth Yukawa remainder quadrature.
                 const double theta_q = junc_q.total_angle();
 
                 for (std::size_t k1 = 0; k1 < junc_p.fan().size(); ++k1) {
@@ -924,7 +1325,6 @@ void GalerkinInteractionEngine::assemble_junction_junction_static(
                                     const double q2_sq = q2.norm_sq();
                                     const auto rm = JunctionRayKernel::integrate(
                                         r1, junc_q.vertex_pos(), q2, 0.0);
-                                    // Analytical 1/(4 pi R) along ray s2 in [0, 1]
                                     const Vec3 vec_1r =
                                         q2 * (c_vec / q2_sq * (rm.j0 - rm.j2) * physics::kInvFourPi);
                                     const double div_1r =
@@ -934,8 +1334,6 @@ void GalerkinInteractionEngine::assemble_junction_junction_static(
                                 };
 
                                 if (ft1.tri_id == ft2.tri_id) {
-                                    // Split [0, 1] at t1 with quadratic grading t2 = t1 - t1*v^2
-                                    // and t2 = t1 + (1 - t1)*v^2
                                     for (std::size_t iv = 0; iv < junc_angle_.size(); ++iv) {
                                         const double v = junc_angle_.nodes_01()[iv];
                                         const double wv = junc_angle_.weights_01()[iv];
@@ -958,7 +1356,6 @@ void GalerkinInteractionEngine::assemble_junction_junction_static(
                     }
                 }
 
-                // Add smooth Yukawa remainder (exp(-sR/(2c)) - 1) / (4 pi R)
                 const auto& sp = junction_fan_cache_[p];
                 const auto& sq = junction_fan_cache_[q];
                 for (const auto& a : sp) {
@@ -969,8 +1366,6 @@ void GalerkinInteractionEngine::assemble_junction_junction_static(
                     }
                 }
             } else {
-                // Distinct junction attachment vertices: smooth direct double quadrature
-                // (or ray-analytic if their fans touch).
                 const auto& sp = junction_fan_cache_[p];
                 const auto& sq = junction_fan_cache_[q];
                 for (const auto& a : sp) {
@@ -984,12 +1379,7 @@ void GalerkinInteractionEngine::assemble_junction_junction_static(
                 }
             }
 
-            alpha[jp * n + jq] += va;
-            beta[jp * n + jq] += vb;
-            if (p != q) {
-                alpha[jq * n + jp] += va;
-                beta[jq * n + jp] += vb;
-            }
+            scatter_sym(target, jp, jq, va, vb);
         }
     }
 }
@@ -1188,7 +1578,8 @@ inline void accum_lag_8obs_1src(
 GalerkinInteractionEngine::TriangleMarchState::TriangleMarchState(
     const GalerkinInteractionEngine& engine,
     std::size_t max_degree,
-    bool use_cuda)
+    bool use_cuda,
+    bool strict_cuda)
     : engine_(engine),
       num_tris_(engine.space_.mesh().num_triangles()),
       max_degree_(max_degree),
@@ -1337,14 +1728,29 @@ GalerkinInteractionEngine::TriangleMarchState::TriangleMarchState(
             }
         } catch (...) {
             cuda_marcher_.reset();
+            if (strict_cuda) {
+                throw;
+            }
         }
     }
 #else
     (void)use_cuda;
+    (void)strict_cuda;
 #endif
 }
 
 GalerkinInteractionEngine::TriangleMarchState::~TriangleMarchState() = default;
+
+void GalerkinInteractionEngine::TriangleMarchState::set_obs_partition(
+    std::size_t obs_offset, std::size_t obs_stride) noexcept {
+    obs_stride_ = (obs_stride > 0) ? obs_stride : 1;
+    obs_offset_ = obs_offset;
+#ifdef LINALG_HAVE_CUDA
+    if (cuda_marcher_) {
+        cuda_marcher_->set_obs_partition(obs_offset_, obs_stride_);
+    }
+#endif
+}
 
 void GalerkinInteractionEngine::TriangleMarchState::push_degree(
     std::size_t deg_j,
@@ -1476,7 +1882,9 @@ void GalerkinInteractionEngine::TriangleMarchState::accumulate_degree(
                 if (idx < n_obs_tot) {
                     const std::size_t p = idx / static_cast<std::size_t>(nq);
                     p_lane[l] = p;
-                    v_lane[l] = tri_has_rwg_[p];
+                    const bool owned =
+                        (p >= obs_offset_) && (((p - obs_offset_) % obs_stride_) == 0);
+                    v_lane[l] = (tri_has_rwg_[p] && owned) ? 1u : 0u;
                     ox[l] = px[idx];
                     oy[l] = py[idx];
                     oz[l] = pz[idx];
@@ -1612,15 +2020,28 @@ void GalerkinInteractionEngine::TriangleMarchState::accumulate_degree(
     const Real* c1k = c1_k_.data();
     const Real* c2k = c2_k_.data();
 
+    const std::size_t n_owned =
+        (obs_offset_ < num_tris_) ? ((num_tris_ - 1 - obs_offset_) / obs_stride_ + 1) : 0;
+
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) if (num_tris_ >= 8)
+#pragma omp parallel for schedule(dynamic, 4) if (n_owned >= 8)
 #endif
-    for (std::size_t p = 0; p < num_tris_; ++p) {
+    for (std::size_t oi = 0; oi < n_owned; ++oi) {
+        const std::size_t p = obs_offset_ + oi * obs_stride_;
         const auto& rwgs_p = engine_.space_.rwgs_on_triangle(p);
         if (rwgs_p.empty()) continue;
 
-        double loc_a[3] = {0.0, 0.0, 0.0};
-        double loc_b[3] = {0.0, 0.0, 0.0};
+        double stack_a[4] = {0.0, 0.0, 0.0, 0.0};
+        double stack_b[4] = {0.0, 0.0, 0.0, 0.0};
+        std::vector<double> heap_a, heap_b;
+        double* loc_a = stack_a;
+        double* loc_b = stack_b;
+        if (rwgs_p.size() > 4) {
+            heap_a.assign(rwgs_p.size(), 0.0);
+            heap_b.assign(rwgs_p.size(), 0.0);
+            loc_a = heap_a.data();
+            loc_b = heap_b.data();
+        }
 
         if (used_cuda) {
 #ifdef LINALG_HAVE_CUDA
@@ -1775,12 +2196,13 @@ void GalerkinInteractionEngine::TriangleMarchState::accumulate_degree(
 
 std::unique_ptr<GalerkinInteractionEngine::TriangleMarchState>
 GalerkinInteractionEngine::create_triangle_march_state(std::size_t max_degree,
-                                                       bool use_cuda) const {
+                                                       bool use_cuda,
+                                                       bool strict_cuda) const {
     if (space_.mesh().num_triangles() == 0 || space_.num_rwg() == 0 ||
         opts_.tri_self_points != opts_.tri_near_points) {
         return nullptr;
     }
-    return std::make_unique<TriangleMarchState>(*this, max_degree, use_cuda);
+    return std::make_unique<TriangleMarchState>(*this, max_degree, use_cuda, strict_cuda);
 }
 
 // ----------------------------------------------------------------------------
@@ -1793,9 +2215,12 @@ void GalerkinInteractionEngine::accumulate_non_tri_history(std::size_t degree_i,
                                                            const std::vector<double>& d_hist,
                                                            std::size_t hist_stride,
                                                            std::vector<double>& hist_a_out,
-                                                           std::vector<double>& hist_b_out) const {
+                                                           std::vector<double>& hist_b_out,
+                                                           std::size_t obs_offset,
+                                                           std::size_t obs_stride) const {
     if (degree_i == 0) return;
 
+    const std::size_t stride = (obs_stride > 0) ? obs_stride : 1;
     const auto& mesh = space_.mesh();
     const std::size_t nt = mesh.num_triangles();
     const std::size_t nw = mesh.num_wires();
@@ -1835,7 +2260,7 @@ void GalerkinInteractionEngine::accumulate_non_tri_history(std::size_t degree_i,
     std::vector<double> g_lags(degree_i);
 
     // 2. Wire x Wire (Wire & Jwire <-> Wire & Jwire)
-    for (std::size_t p = 0; p < nw; ++p) {
+    for (std::size_t p = obs_offset; p < nw; p += stride) {
         const auto& refs_p = space_.bases_on_wire(p);
         if (refs_p.empty()) continue;
         const auto& wp_seg = mesh.wires()[p];
@@ -1886,7 +2311,7 @@ void GalerkinInteractionEngine::accumulate_non_tri_history(std::size_t degree_i,
     }
 
     // 3. Triangle <-> Wire (both RWG testing Wire/Jwire AND Wire/Jwire testing RWG in one pass)
-    for (std::size_t t = 0; t < nt; ++t) {
+    for (std::size_t t = obs_offset; t < nt; t += stride) {
         const auto& rwgs = space_.rwgs_on_triangle(t);
         if (rwgs.empty()) continue;
 
@@ -1954,7 +2379,7 @@ void GalerkinInteractionEngine::accumulate_non_tri_history(std::size_t degree_i,
         const auto& junc = space_.as_junction(jb);
         const auto& jsamples = junction_fan_cache_[ji];
 
-        for (std::size_t t = 0; t < nt; ++t) {
+        for (std::size_t t = obs_offset; t < nt; t += stride) {
             const auto& rwgs = space_.rwgs_on_triangle(t);
             if (rwgs.empty()) continue;
 
@@ -2001,7 +2426,7 @@ void GalerkinInteractionEngine::accumulate_non_tri_history(std::size_t degree_i,
         const std::size_t jb = jids[ji];
         const auto& jsamples = junction_fan_cache_[ji];
 
-        for (std::size_t w = 0; w < nw; ++w) {
+        for (std::size_t w = obs_offset; w < nw; w += stride) {
             const auto& wrefs = space_.bases_on_wire(w);
             if (wrefs.empty()) continue;
             const auto& wseg = mesh.wires()[w];
@@ -2039,7 +2464,7 @@ void GalerkinInteractionEngine::accumulate_non_tri_history(std::size_t degree_i,
     }
 
     // 6. Junction surface fans <-> Junction surface fans
-    for (std::size_t p = 0; p < jids.size(); ++p) {
+    for (std::size_t p = obs_offset; p < jids.size(); p += stride) {
         const std::size_t jp = jids[p];
         const auto& sp = junction_fan_cache_[p];
         for (std::size_t q = 0; q < jids.size(); ++q) {
@@ -2063,14 +2488,19 @@ void GalerkinInteractionEngine::evaluate_fused_history(std::size_t degree_i,
                                                        const std::vector<double>& d_hist,
                                                        std::size_t hist_stride,
                                                        std::vector<double>& hist_a_out,
-                                                       std::vector<double>& hist_b_out) const {
+                                                       std::vector<double>& hist_b_out,
+                                                       std::size_t obs_offset,
+                                                       std::size_t obs_stride) const {
     const std::size_t n = space_.size();
     hist_a_out.assign(n, 0.0);
     hist_b_out.assign(n, 0.0);
     if (degree_i == 0) return;
 
+    const std::size_t stride = (obs_stride > 0) ? obs_stride : 1;
     const auto& mesh = space_.mesh();
     const std::size_t nt = mesh.num_triangles();
+    const std::size_t n_owned_tris =
+        (obs_offset < nt) ? ((nt - 1 - obs_offset) / stride + 1) : 0;
 
     auto contract_basis_history = [&](std::size_t basis_n,
                                       const std::vector<double>& g_lags,
@@ -2090,7 +2520,7 @@ void GalerkinInteractionEngine::evaluate_fused_history(std::size_t degree_i,
     };
 
     // 1. Triangle x Triangle (RWG <-> RWG), 3-tier quadrature, parallelized over test triangles p.
-    if (nt > 0) {
+    if (n_owned_tris > 0) {
 #ifdef _OPENMP
 #pragma omp parallel
 #endif
@@ -2102,7 +2532,8 @@ void GalerkinInteractionEngine::evaluate_fused_history(std::size_t degree_i,
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 4)
 #endif
-            for (std::size_t p = 0; p < nt; ++p) {
+            for (std::size_t oi = 0; oi < n_owned_tris; ++oi) {
+                const std::size_t p = obs_offset + oi * stride;
                 const auto& rwgs_p = space_.rwgs_on_triangle(p);
                 if (rwgs_p.empty()) continue;
 
@@ -2114,11 +2545,22 @@ void GalerkinInteractionEngine::evaluate_fused_history(std::size_t degree_i,
                     const auto& cp = (p == q) ? tri_self_cache_[p] : tri_cache_for_tier(tier, p);
                     const auto& cq = (p == q) ? tri_self_cache_[q] : tri_cache_for_tier(tier, q);
 
+                    Vec3 stack_fm[4];
+                    double stack_dm[4];
+                    std::vector<Vec3> heap_fm;
+                    std::vector<double> heap_dm;
+                    Vec3* fm = stack_fm;
+                    double* dm = stack_dm;
+                    if (rwgs_p.size() > 4) {
+                        heap_fm.resize(rwgs_p.size());
+                        heap_dm.resize(rwgs_p.size());
+                        fm = heap_fm.data();
+                        dm = heap_dm.data();
+                    }
+
                     for (std::size_t a = 0; a < cp.pts.size(); ++a) {
                         const Vec3& r_obs = cp.pts[a];
                         const double wp = cp.w_area[a];
-                        Vec3 fm[3];
-                        double dm[3];
                         for (std::size_t ip = 0; ip < rwgs_p.size(); ++ip) {
                             const auto& rp = space_.as_rwg(rwgs_p[ip].basis_id);
                             fm[ip] = rp.eval(r_obs, rwgs_p[ip].is_plus);
@@ -2163,7 +2605,8 @@ void GalerkinInteractionEngine::evaluate_fused_history(std::size_t degree_i,
         }
     }
 
-    accumulate_non_tri_history(degree_i, e_hist, d_hist, hist_stride, hist_a_out, hist_b_out);
+    accumulate_non_tri_history(degree_i, e_hist, d_hist, hist_stride, hist_a_out, hist_b_out,
+                               obs_offset, stride);
 }
 
 // ----------------------------------------------------------------------------

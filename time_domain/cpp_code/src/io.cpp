@@ -39,6 +39,18 @@ bool parse_bool(const std::string& val) {
     throw std::invalid_argument("Invalid boolean specification: '" + val + "'");
 }
 
+StorageMode parse_storage_mode(const std::string& val) {
+    std::string low = val;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (low == "in_core" || low == "incore") return StorageMode::InCore;
+    if (low == "out_of_core" || low == "outofcore" || low == "ooc" || low == "disk") {
+        return StorageMode::OutOfCore;
+    }
+    throw std::invalid_argument("Invalid storage mode: '" + val +
+                                "' (expected 'in_core' or 'out_of_core')");
+}
+
 }  // namespace
 
 JobConfig JobConfig::load_from_file(const std::string& path) {
@@ -48,6 +60,8 @@ JobConfig JobConfig::load_from_file(const std::string& path) {
     }
 
     JobConfig cfg;
+    bool saw_tri_near = false;
+    bool saw_tri_self = false;
     std::string line;
     while (std::getline(ifs, line)) {
         std::size_t hash = line.find('#');
@@ -86,12 +100,30 @@ JobConfig JobConfig::load_from_file(const std::string& path) {
         else if (key == "max_degree" || key == "degree") cfg.solver_opts.max_degree = static_cast<std::size_t>(std::stoull(val));
         else if (key == "scale_s") cfg.solver_opts.scale_s = std::stod(val);
         else if (key == "solver") cfg.solver_opts.linear_backend = val;
-        else if (key == "threads") cfg.threads = std::stoi(val);
+        else if (key == "storage" || key == "matrix_storage" || key == "mode") {
+            cfg.solver_opts.storage = parse_storage_mode(val);
+        } else if (key == "out_of_core" || key == "ooc") {
+            cfg.solver_opts.storage =
+                parse_bool(val) ? StorageMode::OutOfCore : StorageMode::InCore;
+        } else if (key == "ooc_dir") {
+            cfg.solver_opts.ooc_dir = val;
+        } else if (key == "ooc_slab_cols") {
+            cfg.solver_opts.ooc_slab_cols = static_cast<std::size_t>(std::stoull(val));
+        } else if (key == "ooc_max_mem_gib" || key == "ooc_max_vram_gib") {
+            cfg.solver_opts.ooc_max_mem_gib = std::stod(val);
+        } else if (key == "ooc_keep_files") {
+            cfg.solver_opts.ooc_keep_files = parse_bool(val);
+        } else if (key == "threads") cfg.threads = std::stoi(val);
         else if (key == "verbose") cfg.solver_opts.verbose = parse_bool(val);
         else if (key == "quad_tri_far") cfg.solver_opts.quadrature.tri_far_points = static_cast<std::size_t>(std::stoull(val));
         else if (key == "quad_tri_mid") cfg.solver_opts.quadrature.tri_mid_points = static_cast<std::size_t>(std::stoull(val));
-        else if (key == "quad_tri_near") cfg.solver_opts.quadrature.tri_near_points = static_cast<std::size_t>(std::stoull(val));
-        else if (key == "quad_tri_self") cfg.solver_opts.quadrature.tri_self_points = static_cast<std::size_t>(std::stoull(val));
+        else if (key == "quad_tri_near") {
+            cfg.solver_opts.quadrature.tri_near_points = static_cast<std::size_t>(std::stoull(val));
+            saw_tri_near = true;
+        } else if (key == "quad_tri_self") {
+            cfg.solver_opts.quadrature.tri_self_points = static_cast<std::size_t>(std::stoull(val));
+            saw_tri_self = true;
+        }
         else if (key == "near_ratio") cfg.solver_opts.quadrature.near_distance_ratio = std::stod(val);
         else if (key == "mid_ratio") cfg.solver_opts.quadrature.mid_distance_ratio = std::stod(val);
         else if (key == "quad_wire_far") cfg.solver_opts.quadrature.wire_quad_order = static_cast<std::size_t>(std::stoull(val));
@@ -107,6 +139,10 @@ JobConfig JobConfig::load_from_file(const std::string& path) {
         else if (key == "out_t_start") cfg.out_t_start = std::stod(val);
         else if (key == "out_t_end") cfg.out_t_end = std::stod(val);
         else if (key == "out_n_times") cfg.out_n_times = static_cast<std::size_t>(std::stoull(val));
+    }
+
+    if (saw_tri_near && !saw_tri_self) {
+        cfg.solver_opts.quadrature.tri_self_points = cfg.solver_opts.quadrature.tri_near_points;
     }
 
     if (cfg.mesh_path.empty()) {
@@ -125,13 +161,13 @@ std::shared_ptr<TemporalPulse> JobConfig::build_pulse() const {
     if (waveform == "gaussian_deriv") {
         return std::make_shared<GaussianDerivativePulse>(amplitude, t0, sigma);
     }
-    if (waveform == "modulated_gaussian") {
+    if (waveform == "modulated_gaussian" || waveform == "mod_gaussian") {
         return std::make_shared<ModulatedGaussianPulse>(amplitude, t0, sigma, center_freq);
     }
     if (waveform == "triangular") {
         return std::make_shared<TriangularPulse>(amplitude, t0, duration);
     }
-    if (waveform == "tabulated_spline" || waveform == "tpulse") {
+    if (waveform == "tabulated_spline" || waveform == "tpulse" || waveform == "sampled") {
         return std::make_shared<TabulatedSplinePulse>(
             TabulatedSplinePulse::load_from_file(pulse_file));
     }

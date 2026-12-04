@@ -16,10 +16,29 @@
 
 namespace mod_em {
 
+enum class StorageMode {
+    InCore,
+    OutOfCore
+};
+
+struct TimingStats {
+    double assemble_z = 0.0;
+    double factorize = 0.0;
+    double omega = 0.0;
+    double march = 0.0;
+    double ooc_io = 0.0;
+    double wall = 0.0;
+};
+
 struct ModSolverOptions {
     std::size_t max_degree = 60;
     double scale_s = 0.0;  // <= 0 selects Appendix C optimal s_opt automatically
     std::string linear_backend = "auto";  // "auto" | "cpu" | "lapack" | "cuda" | registered custom
+    StorageMode storage = StorageMode::InCore;
+    std::string ooc_dir = "/tmp/em_mod_ooc";
+    std::size_t ooc_slab_cols = 0;   // 0 = auto from ooc_max_mem_gib
+    double ooc_max_mem_gib = 0.0;    // 0 = default ~6 GiB/rank slab budget
+    bool ooc_keep_files = false;     // true = keep temporary OOC slab files after solve
     QuadratureOptions quadrature;
     bool verbose = false;
 };
@@ -41,6 +60,22 @@ class BasisWeightsResult {
     double scale_s() const noexcept { return scale_s_; }
     const std::string& backend_name() const noexcept { return backend_name_; }
     bool used_cholesky() const noexcept { return used_cholesky_; }
+    StorageMode storage_mode() const noexcept { return storage_mode_; }
+    const std::string& storage_name() const noexcept { return storage_name_; }
+    std::size_t ooc_num_slabs() const noexcept { return ooc_num_slabs_; }
+    std::size_t ooc_slab_cols() const noexcept { return ooc_slab_cols_; }
+    const TimingStats& timing() const noexcept { return timing_; }
+
+    void set_diagnostics(StorageMode storage_mode,
+                         std::size_t ooc_num_slabs,
+                         std::size_t ooc_slab_cols,
+                         TimingStats timing) {
+        storage_mode_ = storage_mode;
+        storage_name_ = (storage_mode == StorageMode::OutOfCore) ? "out_of_core" : "in_core";
+        ooc_num_slabs_ = ooc_num_slabs;
+        ooc_slab_cols_ = ooc_slab_cols;
+        timing_ = timing;
+    }
 
     // Access Hertz vector potential Laguerre coefficient u_{n, i} [Eq. (3.1)].
     Real& weight(std::size_t basis_id, std::size_t degree_i) noexcept {
@@ -65,6 +100,11 @@ class BasisWeightsResult {
     double scale_s_ = 1.0e9;
     std::string backend_name_;
     bool used_cholesky_ = false;
+    StorageMode storage_mode_ = StorageMode::InCore;
+    std::string storage_name_ = "in_core";
+    std::size_t ooc_num_slabs_ = 0;
+    std::size_t ooc_slab_cols_ = 0;
+    TimingStats timing_;
     linalg::DenseMatrix<Real> weights_;  // N x (I + 1)
 };
 

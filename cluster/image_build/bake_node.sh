@@ -167,7 +167,7 @@ build_all_for_precision() {
     make -C "${SRC_DIR}/freq_domain/rwg/c_code" clean
   fi
 
-  # 3. Frequency-domain Sarkar HOB
+  # 3. Frequency-domain Sarkar HOB (C)
   if [[ -d "${SRC_DIR}/freq_domain/hob/c_code" ]]; then
     make -C "${SRC_DIR}/freq_domain/hob/c_code" clean
     make -C "${SRC_DIR}/freq_domain/hob/c_code" \
@@ -179,6 +179,48 @@ build_all_for_precision() {
       install -m 0755 "${SRC_DIR}/freq_domain/hob/c_code/build/test_hob_mpi" "${BIN_DIR}/test_hob_mpi"
     fi
     make -C "${SRC_DIR}/freq_domain/hob/c_code" clean
+  fi
+
+  # 4. Time-domain RWG MOD (C++)
+  if [[ -d "${SRC_DIR}/time_domain/cpp_code" ]]; then
+    make -C "${SRC_DIR}/time_domain/cpp_code" clean
+    make -C "${SRC_DIR}/time_domain/cpp_code" \
+      USE_CUDA=1 USE_MPI=1 USE_NATIVE=0 PRECISION="${prec}" \
+      CUSOLVERMP_HOME="${CUSOLVERMP_HOME}" NCCL_HOME="${NCCL_HOME}" \
+      NVCC="${NVCC_CMD}" -j"${NPROC}" all build/test_mpi
+    install -m 0755 "${SRC_DIR}/time_domain/cpp_code/build/em_mod_cpp" "${BIN_DIR}/em_mod_cpp${suffix}"
+    if [[ -z "${suffix}" ]]; then
+      install -m 0755 "${SRC_DIR}/time_domain/cpp_code/build/test_mpi" "${BIN_DIR}/test_mpi_cpp"
+    fi
+    make -C "${SRC_DIR}/time_domain/cpp_code" clean
+  fi
+
+  # 5. Frequency-domain RWG (C++)
+  if [[ -d "${SRC_DIR}/freq_domain/rwg/cpp_code" ]]; then
+    make -C "${SRC_DIR}/freq_domain/rwg/cpp_code" clean
+    make -C "${SRC_DIR}/freq_domain/rwg/cpp_code" \
+      USE_CUDA=1 USE_MPI=1 USE_NATIVE=0 PRECISION="${prec}" \
+      CUSOLVERMP_HOME="${CUSOLVERMP_HOME}" NCCL_HOME="${NCCL_HOME}" \
+      NVCC="${NVCC_CMD}" -j"${NPROC}" all build/test_fd_mpi
+    install -m 0755 "${SRC_DIR}/freq_domain/rwg/cpp_code/build/em_fd_cpp" "${BIN_DIR}/em_fd_cpp${suffix}"
+    if [[ -z "${suffix}" ]]; then
+      install -m 0755 "${SRC_DIR}/freq_domain/rwg/cpp_code/build/test_fd_mpi" "${BIN_DIR}/test_fd_mpi_cpp"
+    fi
+    make -C "${SRC_DIR}/freq_domain/rwg/cpp_code" clean
+  fi
+
+  # 6. Frequency-domain Sarkar HOB (C++)
+  if [[ -d "${SRC_DIR}/freq_domain/hob/cpp_code" ]]; then
+    make -C "${SRC_DIR}/freq_domain/hob/cpp_code" clean
+    make -C "${SRC_DIR}/freq_domain/hob/cpp_code" \
+      USE_CUDA=1 USE_MPI=1 USE_NATIVE=0 PRECISION="${prec}" \
+      CUSOLVERMP_HOME="${CUSOLVERMP_HOME}" NCCL_HOME="${NCCL_HOME}" \
+      NVCC="${NVCC_CMD}" -j"${NPROC}" all build/test_hob_mpi
+    install -m 0755 "${SRC_DIR}/freq_domain/hob/cpp_code/build/em_hob_cpp" "${BIN_DIR}/em_hob_cpp${suffix}"
+    if [[ -z "${suffix}" ]]; then
+      install -m 0755 "${SRC_DIR}/freq_domain/hob/cpp_code/build/test_hob_mpi" "${BIN_DIR}/test_hob_mpi_cpp"
+    fi
+    make -C "${SRC_DIR}/freq_domain/hob/cpp_code" clean
   fi
 }
 

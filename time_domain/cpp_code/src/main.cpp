@@ -12,6 +12,13 @@
 #include <omp.h>
 #endif
 
+#ifdef EM_ENABLE_MPI
+#ifndef OMPI_SKIP_MPICXX
+#define OMPI_SKIP_MPICXX 1
+#endif
+#include <mpi.h>
+#endif
+
 namespace {
 
 void print_usage(const char* prog) {
@@ -21,15 +28,13 @@ void print_usage(const char* prog) {
               << "must be specified in the config file.\n";
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
+int run_app(int argc, char** argv, int mpi_rank) {
     try {
         std::string config_path;
         if (argc == 2) {
             std::string arg = argv[1];
             if (arg == "-h" || arg == "--help") {
-                print_usage(argv[0]);
+                if (mpi_rank == 0) print_usage(argv[0]);
                 return 0;
             }
             if (!arg.empty() && arg[0] == '-') {
@@ -42,7 +47,7 @@ int main(int argc, char** argv) {
                    (std::string(argv[1]) == "--config" || std::string(argv[1]) == "-c")) {
             config_path = argv[2];
         } else {
-            print_usage(argv[0]);
+            if (mpi_rank == 0) print_usage(argv[0]);
             return 1;
         }
 
@@ -63,39 +68,58 @@ int main(int argc, char** argv) {
         const double elapsed_s =
             std::chrono::duration<double>(t_end - t_start).count();
 
-        if (!cfg.out_laguerre_csv.empty()) {
-            mod_em::WeightsExporter::write_laguerre_csv(
-                cfg.out_laguerre_csv, solver.basis_space(), result);
-        }
-        if (!cfg.out_laguerre_bin.empty()) {
-            mod_em::WeightsExporter::write_laguerre_binary(
-                cfg.out_laguerre_bin, solver.basis_space(), result);
-        }
-        if (!cfg.out_time_csv.empty() && cfg.out_n_times > 0) {
-            std::vector<double> times(cfg.out_n_times);
-            for (std::size_t k = 0; k < cfg.out_n_times; ++k) {
-                double frac = (cfg.out_n_times > 1)
-                                  ? static_cast<double>(k) / static_cast<double>(cfg.out_n_times - 1)
-                                  : 0.0;
-                times[k] = cfg.out_t_start + frac * (cfg.out_t_end - cfg.out_t_start);
+        if (mpi_rank == 0) {
+            if (!cfg.out_laguerre_csv.empty()) {
+                mod_em::WeightsExporter::write_laguerre_csv(
+                    cfg.out_laguerre_csv, solver.basis_space(), result);
             }
-            mod_em::WeightsExporter::write_time_csv(
-                cfg.out_time_csv, solver.basis_space(), result, times);
-        }
+            if (!cfg.out_laguerre_bin.empty()) {
+                mod_em::WeightsExporter::write_laguerre_binary(
+                    cfg.out_laguerre_bin, solver.basis_space(), result);
+            }
+            if (!cfg.out_time_csv.empty() && cfg.out_n_times > 0) {
+                std::vector<double> times(cfg.out_n_times);
+                for (std::size_t k = 0; k < cfg.out_n_times; ++k) {
+                    const double frac =
+                        (cfg.out_n_times > 1)
+                            ? static_cast<double>(k) / static_cast<double>(cfg.out_n_times - 1)
+                            : 0.0;
+                    times[k] = cfg.out_t_start + frac * (cfg.out_t_end - cfg.out_t_start);
+                }
+                mod_em::WeightsExporter::write_time_csv(
+                    cfg.out_time_csv, solver.basis_space(), result, times);
+            }
 
-        std::cout << "Solved PEC TD-EFIE MOD (C++ OOP): N=" << result.num_bases()
-                  << " (RWG=" << solver.basis_space().num_rwg()
-                  << ", WIRE=" << solver.basis_space().num_wire()
-                  << ", JUNCTION=" << solver.basis_space().num_junction() << ")"
-                  << ", I=" << result.max_degree()
-                  << ", s=" << result.scale_s()
-                  << ", backend=" << result.backend_name()
-                  << (result.used_cholesky() ? "(Cholesky)" : "(LU)")
-                  << ", Real=" << sizeof(mod_em::Real) * 8 << "-bit"
-                  << ", elapsed=" << elapsed_s << "s\n";
+            std::cout << "Solved PEC TD-EFIE MOD (C++ OOP): N=" << result.num_bases()
+                      << " (RWG=" << solver.basis_space().num_rwg()
+                      << ", WIRE=" << solver.basis_space().num_wire()
+                      << ", JUNCTION=" << solver.basis_space().num_junction() << ")"
+                      << ", I=" << result.max_degree()
+                      << ", s=" << result.scale_s()
+                      << ", storage=" << result.storage_name()
+                      << ", backend=" << result.backend_name()
+                      << (result.used_cholesky() ? "(Cholesky)" : "(LU)")
+                      << ", Real=" << sizeof(mod_em::Real) * 8 << "-bit"
+                      << ", elapsed=" << elapsed_s << "s\n";
+        }
         return 0;
     } catch (const std::exception& ex) {
-        std::cerr << "Error: " << ex.what() << "\n";
+        std::cerr << "Error [rank " << mpi_rank << "]: " << ex.what() << "\n";
         return 1;
     }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    int mpi_rank = 0;
+#ifdef EM_ENABLE_MPI
+    MPI_Init(&argc, &argv);
+    MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
+#endif
+    const int exit_code = run_app(argc, argv, mpi_rank);
+#ifdef EM_ENABLE_MPI
+    MPI_Finalize();
+#endif
+    return exit_code;
 }

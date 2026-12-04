@@ -175,13 +175,28 @@ for vm in "${VM_NAMES[@]}"; do
         CUSOLVERMP_HOME=\"\${CUSOLVERMP_HOME}\" NCCL_HOME=\"\${NCCL_HOME}\" \
         NVCC=\"nvcc -arch=${GPU_ARCH}\" -j\"\$(nproc)\" all build/test_mpi
     fi
+    if [[ '${BUILD_TD}' -eq 1 && -d ~/em-mod/time_domain/cpp_code ]]; then
+      make -C ~/em-mod/time_domain/cpp_code USE_CUDA=1 USE_MPI=1 \
+        CUSOLVERMP_HOME=\"\${CUSOLVERMP_HOME}\" NCCL_HOME=\"\${NCCL_HOME}\" \
+        NVCC=\"nvcc -arch=${GPU_ARCH}\" -j\"\$(nproc)\" all build/test_mpi
+    fi
     if [[ '${BUILD_FD}' -eq 1 && -d ~/em-mod/freq_domain/rwg/c_code ]]; then
       make -C ~/em-mod/freq_domain/rwg/c_code USE_CUDA=1 USE_MPI=1 \
         CUSOLVERMP_HOME=\"\${CUSOLVERMP_HOME}\" NCCL_HOME=\"\${NCCL_HOME}\" \
         NVCC=\"nvcc -arch=${GPU_ARCH}\" -j\"\$(nproc)\" all build/test_fd_mpi
     fi
+    if [[ '${BUILD_FD}' -eq 1 && -d ~/em-mod/freq_domain/rwg/cpp_code ]]; then
+      make -C ~/em-mod/freq_domain/rwg/cpp_code USE_CUDA=1 USE_MPI=1 \
+        CUSOLVERMP_HOME=\"\${CUSOLVERMP_HOME}\" NCCL_HOME=\"\${NCCL_HOME}\" \
+        NVCC=\"nvcc -arch=${GPU_ARCH}\" -j\"\$(nproc)\" all build/test_fd_mpi
+    fi
     if [[ '${BUILD_FD}' -eq 1 && -d ~/em-mod/freq_domain/hob/c_code ]]; then
       make -C ~/em-mod/freq_domain/hob/c_code USE_CUDA=1 USE_MPI=1 \
+        CUSOLVERMP_HOME=\"\${CUSOLVERMP_HOME}\" NCCL_HOME=\"\${NCCL_HOME}\" \
+        NVCC=\"nvcc -arch=${GPU_ARCH}\" -j\"\$(nproc)\" all build/test_hob_mpi
+    fi
+    if [[ '${BUILD_FD}' -eq 1 && -d ~/em-mod/freq_domain/hob/cpp_code ]]; then
+      make -C ~/em-mod/freq_domain/hob/cpp_code USE_CUDA=1 USE_MPI=1 \
         CUSOLVERMP_HOME=\"\${CUSOLVERMP_HOME}\" NCCL_HOME=\"\${NCCL_HOME}\" \
         NVCC=\"nvcc -arch=${GPU_ARCH}\" -j\"\$(nproc)\" all build/test_hob_mpi
     fi

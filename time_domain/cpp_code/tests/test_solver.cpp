@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include <unistd.h>
+
 namespace {
 
 using namespace mod_em;
@@ -150,11 +152,114 @@ void test_fused_vs_direct_and_backend_swap() {
     }
 }
 
+void test_out_of_core_and_config() {
+    const double tol_ooc = kIsSinglePrecision ? 5e-4 : 1e-11;
+    const std::string ooc_dir = "/tmp/em_mod_cpp_ooc_unit_test";
+
+    // 1. Mixed RWG + Wire + Junction monopole-on-plate with multi-slab OOC (cpu+ooc and auto+ooc)
+    {
+        const ConductorMesh mono = ConductorMesh::make_monopole_on_plate(1.0, 2, 0.5, 4, 0.002);
+        auto pulse = std::make_shared<GaussianPulse>(1.0, 10e-9, 1.5e-9);
+        auto src = WireDeltaGapSource::at_position(Vec3(0.0, 0.0, 0.0), pulse, 1.0);
+
+        ModSolverOptions opts_ref;
+        opts_ref.max_degree = 14;
+        opts_ref.linear_backend = "cpu";
+        opts_ref.storage = StorageMode::InCore;
+        TdEfieModSolver ref_solver(mono, opts_ref);
+        const auto res_ref = ref_solver.solve(src);
+
+        for (const std::string& backend : {std::string("cpu"), std::string("auto")}) {
+            for (const std::size_t slab_b : {std::size_t{5}, std::size_t{3}}) {
+                ModSolverOptions opts_ooc = opts_ref;
+                opts_ooc.linear_backend = backend;
+                opts_ooc.storage = StorageMode::OutOfCore;
+                opts_ooc.ooc_dir = ooc_dir;
+                opts_ooc.ooc_slab_cols = slab_b;
+                opts_ooc.ooc_keep_files = false;
+
+                TdEfieModSolver ooc_solver(mono, opts_ooc);
+                const auto res_ooc = ooc_solver.solve(src);
+                check(res_ooc.storage_mode() == StorageMode::OutOfCore, "Expected OutOfCore mode");
+                check(res_ooc.ooc_num_slabs() > 1, "Expected multiple OOC slabs");
+                const double diff = relative_l2_diff(res_ooc, res_ref);
+                check(diff < tol_ooc,
+                      "OOC monopole mismatch (backend=" + backend + ", B=" +
+                          std::to_string(slab_b) + "): " + std::to_string(diff));
+
+                // Verify automatic cleanup of slab files
+                const std::string lu0 = ooc_dir + "/mod_lu_s0_r0.bin";
+                std::ifstream check_f(lu0);
+                check(!check_f.good(), "Expected OOC slab file to be auto-deleted: " + lu0);
+            }
+        }
+        std::cout << "  [OK] monopole-junction OOC multi-slab (B=5,3; cpu & auto)\n";
+    }
+
+    // 2. Pure-RWG 4x4 plate (N=40) with uneven OOC slab width B=13 (4 slabs: 13+13+13+1)
+    {
+        const ConductorMesh plate = ConductorMesh::make_rectangular_plate(1.0, 1.0, 4, 4);
+        auto pulse = std::make_shared<GaussianPulse>(1.0, 20e-9, 2e-9);
+        PlaneWaveSource pw(Vec3(0.0, 0.0, -1.0), Vec3(1.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0), pulse);
+
+        ModSolverOptions opts_ref;
+        opts_ref.max_degree = 14;
+        opts_ref.linear_backend = "cpu";
+        TdEfieModSolver ref_solver(plate, opts_ref);
+        const auto res_ref = ref_solver.solve(pw);
+
+        ModSolverOptions opts_ooc = opts_ref;
+        opts_ooc.linear_backend = "auto";
+        opts_ooc.storage = StorageMode::OutOfCore;
+        opts_ooc.ooc_dir = ooc_dir;
+        opts_ooc.ooc_slab_cols = 13;
+        opts_ooc.ooc_keep_files = false;
+        TdEfieModSolver ooc_solver(plate, opts_ooc);
+        const auto res_ooc = ooc_solver.solve(pw);
+        const double diff = relative_l2_diff(res_ooc, res_ref);
+        check(res_ooc.ooc_num_slabs() == 4, "Expected 4 slabs for N=40, B=13");
+        check(diff < tol_ooc, "OOC plate N=40 mismatch: " + std::to_string(diff));
+        std::cout << "  [OK] 4x4 plate (N=40) OOC B=13 (4 slabs) rel_L2=" << diff
+                  << " backend=" << res_ooc.backend_name() << "\n";
+    }
+
+    (void)rmdir(ooc_dir.c_str());
+
+    // 3. Config file parsing of OOC options & quad_tri_near -> quad_tri_self sync
+    {
+        const std::string cfg_path = "/tmp/em_mod_cpp_test_ooc.cfg";
+        {
+            std::ofstream ofs(cfg_path);
+            ofs << "mesh = dummy.msh\n"
+                << "storage = out_of_core\n"
+                << "ooc_dir = /tmp/custom_ooc\n"
+                << "ooc_slab_cols = 64\n"
+                << "ooc_max_mem_gib = 4.5\n"
+                << "ooc_keep_files = true\n"
+                << "quad_tri_near = 12\n";
+        }
+        const JobConfig cfg = JobConfig::load_from_file(cfg_path);
+        std::remove(cfg_path.c_str());
+
+        check(cfg.solver_opts.storage == StorageMode::OutOfCore, "Config storage parse failed");
+        check(cfg.solver_opts.ooc_dir == "/tmp/custom_ooc", "Config ooc_dir parse failed");
+        check(cfg.solver_opts.ooc_slab_cols == 64, "Config ooc_slab_cols parse failed");
+        check(std::abs(cfg.solver_opts.ooc_max_mem_gib - 4.5) < 1e-12,
+              "Config ooc_max_mem_gib parse failed");
+        check(cfg.solver_opts.ooc_keep_files == true, "Config ooc_keep_files parse failed");
+        check(cfg.solver_opts.quadrature.tri_near_points == 12 &&
+                  cfg.solver_opts.quadrature.tri_self_points == 12,
+              "Config quad_tri_near -> tri_self sync failed");
+        std::cout << "  [OK] .cfg OOC keys & quad_tri_near sync parsed\n";
+    }
+}
+
 }  // namespace
 
 int main() {
     std::cout << "Running cpp_code solver tests (Real=" << sizeof(Real) * 8 << "-bit)...\n";
     test_fused_vs_direct_and_backend_swap();
+    test_out_of_core_and_config();
     std::cout << "All cpp_code solver tests PASSED.\n";
     return 0;
 }

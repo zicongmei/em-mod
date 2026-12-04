@@ -42,6 +42,9 @@ class CudaTriangleMarcher {
     CudaTriangleMarcher(const CudaTriangleMarcher&) = delete;
     CudaTriangleMarcher& operator=(const CudaTriangleMarcher&) = delete;
 
+    // Partition observation triangles across MPI ranks: rank owns p = obs_offset + k * obs_stride.
+    void set_obs_partition(std::size_t obs_offset, std::size_t obs_stride) noexcept;
+
     // Upload newly solved degree j element-level source history slices to GPU.
     void push_degree(std::size_t deg_j,
                      const std::array<const Real*, 3>& ex_slice,
