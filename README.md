@@ -40,8 +40,8 @@ All time-domain solvers, shared Gmsh examples, and post-processing utilities liv
 | [`time_domain/python_code/`](time_domain/python_code/README.md) | From-scratch Object-Oriented Python 3 (zero required third-party deps) | `time_domain/python_code/linalg/` (`LinearSolver` & `MatrixOperator` ABCs, `BackendRegistry`, pure Python, optional NumPy/SciPy & CuPy CUDA) | `time_domain/python_code/linalg/config.py` (`USE_SINGLE_PRECISION = False`) |
 | [`time_domain/examples/`](time_domain/examples/README.md) | Shared Gmsh meshes, CAD scripts, configs, and reference weight CSVs (one subdir per example) | `examples/plate/`, `examples/monopole_plate/`, `examples/boeing_737/`, `examples/airbus_a380/` | — |
 | [`time_domain/utils/`](time_domain/utils/README.md) | Python 3 post-processing & planning utilities (zero third-party deps) | `current_distribution.py` (Gmsh `$ElementData`), `scattering_pattern.py` (Gmsh 3D balloon `$NodeData` RCS & Directivity), `estimate_resources.py` (matrix size & RAM/VRAM estimator) | — |
-| [`freq_domain/rwg/`](freq_domain/rwg/README.md) | Pure C11 Frequency-Domain EFIE MoM (RWG + Wire + Junction) + FT comparison tool | Single-node CPU/LAPACK and multi-VM GPU MPI + NCCL + `cuSOLVERMp` (`CUDA_C_64F`/`CUDA_C_32F`) | `freq_domain/rwg/c_code/include/em_precision.h` (`EM_USE_FLOAT 0`) |
-| [`freq_domain/hob/`](freq_domain/hob/README.md) | Pure C11 Frequency-Domain EFIE MoM with Sarkar Higher-Order Basis Functions (bilinear quads) | Single-node CPU/LAPACK and multi-VM GPU MPI + NCCL + `cuSOLVERMp` (`CUDA_C_64F`/`CUDA_C_32F`) | `freq_domain/hob/c_code/include/hob_precision.h` (`EM_USE_FLOAT 0`) |
+| [`freq_domain/rwg/`](freq_domain/rwg/README.md) | C11 (`c_code/`) & Object-Oriented C++17 (`cpp_code/`) Frequency-Domain EFIE MoM (RWG + Wire + Junction) + FT comparison tool | Single-node CPU/LAPACK, CUDA GPU matrix filling, and multi-GPU MPI + NCCL + `cuSOLVERMp` (`CUDA_C_64F`/`CUDA_C_32F`) | `freq_domain/rwg/c_code/include/em_precision.h` / `cpp_code/include/fd_em/precision.hpp` (`EM_USE_FLOAT 0`) |
+| [`freq_domain/hob/`](freq_domain/hob/README.md) | C11 (`c_code/`) & Object-Oriented C++17 (`cpp_code/`) Frequency-Domain EFIE MoM with Sarkar Higher-Order Basis Functions (bilinear quads) | Single-node CPU/LAPACK, CUDA GPU matrix filling, multi-GPU MPI + NCCL + `cuSOLVERMp`, and Out-of-Core left-looking slab LU | `freq_domain/hob/c_code/include/hob_precision.h` / `cpp_code/include/hob_em/precision.hpp` (`EM_USE_FLOAT 0`) |
 | [`cluster/`](cluster/README.md) | Multi-VM GCP GPU cluster provisioning (Terraform + bash scripts) | OpenMPI + NCCL + `cuSOLVERMp` VM bootstrap, passwordless MPI SSH setup, and `mpirun` launcher | — |
 
 ---
@@ -81,7 +81,9 @@ PYTHONPATH=python_code python3 -m td_efie_mod examples/plate/planewave.cfg
 
 ---
 
-## Performance Benchmark — Boeing 737 (30 MHz)
+## Performance Benchmarks
+
+### Single-GPU Baseline — Boeing 737 (30 MHz, CPU Assembly + GPU March)
 
 Measured on [`time_domain/examples/boeing_737/planewave.cfg`](time_domain/examples/boeing_737/planewave.cfg) (`4,558` triangles, **`N = 6,760` RWG unknowns**, `I = 80` Laguerre degrees, IEEE-754 `double` / FP64, 3-tier `16/7/3` quadrature, `solver = cuda`, including CSV output of Laguerre weights and 201 time samples):
 
@@ -91,3 +93,29 @@ Measured on [`time_domain/examples/boeing_737/planewave.cfg`](time_domain/exampl
 | **C++17** (`cpp_code`) | NVIDIA Tesla T4 (`n1-standard-4`, 4 vCPUs) | 15.24 s | 2.00 s | 4.94 s | 139.96 s | **2m 43.5s** (`163.5 s`) | 100% / 85.4% | 1,455 MiB | 1,711 MiB |
 | **Python 3** (`python_code`, CuPy) | NVIDIA Tesla T4 (`n1-standard-4`, 4 vCPUs) | 13.02 s | 1.53 s | 1.86 s | 144.85 s | **2m 48.1s** (`168.1 s`) | 100% / 88.6% | 2,265 MiB | 3,065 MiB |
 | **C11** (`c_code`) | NVIDIA L4 (`g2-standard-4`, 4 vCPUs) | 9.79 s | 0.75 s | 1.37 s | 77.79 s | **1m 30.9s** (`90.9 s`) | 100% / 85.1% | 1,552 MiB | 1,375 MiB |
+
+### Multi-GPU C11 vs C++17 Comparison — 2× Tesla T4 (GPU Assembly + MPI + NCCL + `cuSOLVERMp` + Out-of-Core)
+
+Measured head-to-head on a 2-node GPU cluster (**2× `n1-standard-8`**, **1× NVIDIA Tesla T4 (15 GiB VRAM)** + **375 GiB Local NVMe** per node, 2 MPI ranks, IEEE-754 `double` / FP64, CUDA GPU matrix filling enabled):
+
+#### Frequency-Domain Solvers (`em_fd` vs `em_fd_cpp`, `em_hob` vs `em_hob_cpp`)
+
+| Benchmark | Unknowns (`N`) / Dense `Z` | Storage Mode (Peak VRAM / GPU) | Metric | C11 | C++17 | C++ vs C | `rel_L2(C++ vs C)` |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| **FD RWG In-Core**<br>Airbus A380, 30 MHz | `28,642` (`12.23 GiB`) | In-Core (~47.5%) | `assemble`<br>`solve`<br>**`wall`** | `7.02 s`<br>`140.38 s`<br>**`148.35 s`** | `6.91 s`<br>`141.42 s`<br>**`149.30 s`** | `1.02×` faster<br>`-0.7%`<br>**`-0.6%`** | `3.19e-13` |
+| **FD HOB In-Core**<br>Airbus A380, `order = 3`, 30 MHz | `38,694` (`22.31 GiB`) | In-Core (~82.9%) | `assemble`<br>`solve`<br>**`wall`** | `7.08 s`<br>`339.66 s`<br>**`347.68 s`** | `7.00 s`<br>`339.54 s`<br>**`347.46 s`** | `1.01×` faster<br>`+0.04%`<br>**`+0.06%`** | `1.20e-12` |
+| **FD HOB Out-of-Core**<br>Airbus A380, `order = 3`, 30 MHz | `51,024` (`38.79 GiB` > 2×T4 VRAM) | OOC **4 slabs** (`B = 15,360`, 48.4%) | `assemble`<br>`solve` (`ooc_io`)<br>**`wall`** | `19.77 s`<br>`875.70 s` (`54.57 s`)<br>**`897.25 s`** | `19.45 s`<br>`872.55 s` (`52.02 s`)<br>**`898.03 s`** | `1.02×` faster<br>`+0.4%`<br>**`-0.09%`** | `1.46e-11` |
+
+#### Time-Domain RWG Solver (`em_mod` vs `em_mod_cpp`)
+
+| Benchmark | Unknowns (`N`, `I`) / Matrices | Storage Mode (Peak VRAM / GPU) | Phase | C11 | C++17 | C++ vs C |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| **TD RWG In-Core**<br>Boeing 737, 30 MHz | `N = 6,760`, `I = 80` | In-Core (~9.8%) | `assemble_Z`<br>`factorize`<br>`omega`<br>`march`<br>**Phase Sum** | `0.99 s`<br>`1.67 s`<br>`2.53 s`<br>`91.67 s`<br>**`96.87 s`** | `0.53 s`<br>`1.87 s`<br>`9.59 s`<br>`93.95 s`<br>**`105.94 s`** | **`1.86×` faster**<br>`-11.5%`<br>`3.79×` slower<br>`-2.5%`<br>**`-9.4%`** |
+| **TD RWG Out-of-Core (1-slab)**<br>Airbus A380, 30 MHz | `N = 28,642`, `I = 20` (`18.34 GiB`) | OOC 1 slab (`B = 28,642`, 26.8%) | `assemble_Z`<br>`factorize`<br>`omega`<br>`march` (`ooc_io`)<br>**Phase Sum** | `12.05 s`<br>`48.85 s`<br>`2.11 s`<br>`172.75 s` (`61.15 s`)<br>**`235.75 s`** | `5.58 s`<br>`49.87 s`<br>`11.42 s`<br>`174.88 s` (`63.74 s`)<br>**`241.74 s`** | **`2.16×` faster**<br>`-2.1%`<br>`5.41×` slower<br>`-1.2%`<br>**`-2.5%`** |
+| **TD RWG Out-of-Core (4-slab)**<br>Airbus A380, 30 MHz | `N = 28,642`, `I = 20` (`18.34 GiB`) | OOC **4 slabs** (`B = 7,680`, 11.6%) | `assemble_Z`<br>`factorize`<br>`omega`<br>`march` (`ooc_io`)<br>**Phase Sum** | `10.10 s`<br>`51.08 s`<br>`2.03 s`<br>`173.48 s` (`63.73 s`)<br>**`236.68 s`** | `5.84 s`<br>`52.85 s`<br>`11.86 s`<br>`177.49 s` (`64.97 s`)<br>**`248.04 s`** | **`1.73×` faster**<br>`-3.5%`<br>`5.85×` slower<br>`-2.3%`<br>**`-4.8%`** |
+
+**Notes:**
+- **Frequency-domain parity:** C++17 matches C11 within **±0.1%–0.6%** end-to-end across in-core (`28.6k` RWG, `38.7k` HOB) and 4-slab Out-of-Core (`51,024`-unknown, `38.79 GiB` HOB) solves with identical peak VRAM and `rel_L2 = 3.2e-13 .. 1.5e-11`.
+- **Time-domain GPU assembly speedup:** GPU matrix filling reduces Boeing 737 `assemble_Z` from `9.36 s` (C) / `15.24 s` (C++) on CPU down to `0.99 s` (C) / `0.53 s` (C++) on 2× T4. C++17 is **1.73×–2.16× faster** than C11 in `assemble_Z` because its `std::map`-ordered RWG basis indices preserve spatial locality (improving GPU L2 atomic cache hit rate and rank column filtering).
+- **Time-domain `omega` excitation RHS:** C++17 uses a fixed 64-panel `[0, t_end]` Laguerre projection per quadrature point (`9.6–11.9 s`), whereas C11 integrates over the pulse support window `[t_min, t_max]` with adaptive panels (`2.0–2.5 s`).
+- **Time-domain accuracy verification:** 4-slab vs 1-slab OOC internal consistency is `rel_L2 = 2.40e-10` (C++) and `3.47e-10` (C); C++ vs C cross-check at `deg = 0` with identical `quad_tri_near = 25` agrees to `rel_L2 = 6.03e-12` across all `6,760` Boeing 737 edges.
