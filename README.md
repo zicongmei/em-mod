@@ -43,6 +43,7 @@ All time-domain solvers, shared Gmsh examples, and post-processing utilities liv
 | [`freq_domain/rwg/`](freq_domain/rwg/README.md) | C11 (`c_code/`) & Object-Oriented C++17 (`cpp_code/`) Frequency-Domain EFIE MoM (RWG + Wire + Junction) + FT comparison tool | Single-node CPU/LAPACK, CUDA GPU matrix filling, and multi-GPU MPI + NCCL + `cuSOLVERMp` (`CUDA_C_64F`/`CUDA_C_32F`) | `freq_domain/rwg/c_code/include/em_precision.h` / `cpp_code/include/fd_em/precision.hpp` (`EM_USE_FLOAT 0`) |
 | [`freq_domain/hob/`](freq_domain/hob/README.md) | C11 (`c_code/`) & Object-Oriented C++17 (`cpp_code/`) Frequency-Domain EFIE MoM with Sarkar Higher-Order Basis Functions (bilinear quads) | Single-node CPU/LAPACK, CUDA GPU matrix filling, multi-GPU MPI + NCCL + `cuSOLVERMp`, and Out-of-Core left-looking slab LU | `freq_domain/hob/c_code/include/hob_precision.h` / `cpp_code/include/hob_em/precision.hpp` (`EM_USE_FLOAT 0`) |
 | [`cluster/`](cluster/README.md) | Multi-VM GCP GPU cluster provisioning (Terraform + bash scripts) | OpenMPI + NCCL + `cuSOLVERMp` VM bootstrap, passwordless MPI SSH setup, and `mpirun` launcher | — |
+| [`gui/`](gui/README.md) | Optional desktop GUI integrations ([`gui/freeCAD/`](gui/freeCAD/README.md) Workbench & [`gui/SALOME/`](gui/SALOME/README.md) Plugin) | CAD/mesh export → Gmsh `.msh`, one-click "Run EM Simulation", resource estimation, and Gmsh result viewing | — |
 
 ---
 

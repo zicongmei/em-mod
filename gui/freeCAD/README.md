@@ -41,17 +41,42 @@ bash gui/freeCAD/install.sh --flatpak
 
 Then restart FreeCAD and select **EM-MOD** from the workbench dropdown.
 
-## Quick Workflow in FreeCAD
+## Toolbar & Menu Commands (`EM-MOD`)
 
-1. Create or open a 3D PEC geometry in FreeCAD (e.g., a plate or fuselage in **Part** / **Part Design**).
-2. Switch to the **EM-MOD** workbench.
-3. Click **New EM Simulation** (creates an `EMModSimulation` tree item and opens the setup dialog):
-   - Choose **Solver Family** (`td_rwg`, `fd_rwg`, `fd_hob`) and **Implementation** (`cpp`, `c`, or `python`).
-   - Select **Geometry Source** (selected FreeCAD 3D object(s) or an existing `.msh` file).
-   - Configure **Excitation**, **Meshing** (auto `lambda/10` or explicit max size), and **Solver & Post-Proc** (In-Core / Out-of-Core / MPI).
+| Command | Action |
+| --- | --- |
+| **New EM Simulation** | Creates an `EMModSimulation` object in the active FreeCAD document and opens the setup dialog |
+| **Edit EM Setup** | Edits solver family, implementation, geometry source, excitation, meshing, OOC, and MPI settings |
+| **Export & Mesh (Gmsh)** | Exports selected FreeCAD shape(s) to STEP (scaled `mm → m`) and meshes via `gmsh` into ASCII `.msh` v4.1 |
+| **Run EM Simulation** | Runs meshing (if needed) → `em-mod` solver → optional TD post-processing with live logs and a **Stop** button |
+| **Estimate Memory / VRAM** | Runs `time_domain/utils/estimate_resources.py` on the generated mesh and config |
+| **View Results (Gmsh)** | Opens generated surface current (`current_dist.msh` / `fd_hob_current.msh`) and 3D RCS (`scattering_pattern.msh`) in Gmsh |
+
+## Step-by-Step Usage
+
+### Workflow A — Run on a New FreeCAD 3D CAD Model
+1. Create or open a 3D PEC geometry in FreeCAD (e.g., a plate, box, or fuselage in **Part** / **Part Design**).
+2. Switch to the **EM-MOD** workbench in the workbench dropdown.
+3. Select your 3D object(s) in the viewport or tree and click **New EM Simulation**:
+   - **Simulation tab:** pick **Solver Family** (`td_rwg`, `fd_rwg`, `fd_hob`), **Implementation** (`cpp`, `c`, or `python`), **Output Directory**, and **Geometry Source = Export Selected FreeCAD 3D Object(s) via Gmsh**.
+   - **Excitation tab:** set plane-wave `k_dir`, `E0`, `r_ref` (or thin-wire `wire_port` position) and waveform/frequency sweep parameters.
+   - **Meshing tab:** set `Target f_max [Hz]` for automatic `lambda/10` (RWG) or `lambda/3` (HOB) sizing, or enter an explicit max element size in meters.
+   - **Solver & Post-Proc tab:** choose backend (`auto`/`cpu`/`lapack`/`cuda`), storage (`in_core`/`out_of_core`), optional MPI (`mpirun -np N`), and TD Gmsh post-processing views.
 4. *(Optional)* Click **Export & Mesh (Gmsh)** and **Estimate Memory / VRAM** to verify element count and RAM/VRAM before solving.
-5. Click **Run EM Simulation** to mesh, solve, and post-process with live log output.
-6. Click **View Results (Gmsh)** to open the surface current map and/or 3D RCS balloon directly in Gmsh.
+5. Click **Run EM Simulation** and watch live progress in the log dialog (click **Stop** anytime to cancel).
+6. Click **View Results (Gmsh)** to inspect the 3D surface current distribution and/or RCS balloon.
+7. Save your FreeCAD file (`.FCStd`) — all simulation settings persist on the `EMModSimulation` tree item.
+
+### Workflow B — Run on an Existing `em-mod` `.msh` File
+1. Click **New EM Simulation** (or **Edit EM Setup**).
+2. On the **Simulation** tab, set **Geometry Source = Use Existing Gmsh .msh File** and browse to any `.msh` file (e.g., `time_domain/examples/boeing_737/boeing_737.msh` or `freq_domain/hob/examples/airbus_a380/airbus_a380_quad.msh`).
+3. Click **Run EM Simulation**.
+
+## Troubleshooting
+
+- **Blank 3D viewport over Remote Desktop / X11:** launch FreeCAD with `LIBGL_ALWAYS_SOFTWARE=1 freecad`.
+- **"Solver Binary Not Built" error:** compile the selected solver first (e.g., `make -C time_domain/cpp_code -j"$(nproc)"`) or verify **em-mod Repo Root** in **Edit EM Setup**.
+- **Uninstall:** `bash gui/freeCAD/install.sh --uninstall` (add `--flatpak` if installed for Flatpak).
 
 ## Running Core Unit Tests
 
